@@ -67,6 +67,7 @@ voice = [
     "sounddevice>=0.5; python_version >= '3.11'",
     "pywebrtc-audio>=0.2; python_version >= '3.11' and (sys_platform == 'darwin' or (sys_platform == 'win32' and platform_machine == 'AMD64'))",
 ]
+mount = ["mfusepy>=3.0"]
 
 [project.urls]
 Homepage = "https://github.com/nikships/muse-cli"

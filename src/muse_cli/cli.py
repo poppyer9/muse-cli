@@ -1802,6 +1802,27 @@ def cmd_acp(args):
     acp.main_cmd(args)
 
 
+def cmd_mount(args):
+    from . import mount
+    try:
+        mount.require_mfusepy()
+        if args.demo:
+            gw_factory = mount.DemoGateway
+        else:
+            cfg = load_config()
+            gw_factory = lambda: connect(cfg)
+        mount.run_mount(
+            args.mountpoint,
+            gw_factory=gw_factory,
+            cache_ttl=args.cache_ttl,
+            foreground=args.foreground,
+            allow_other=args.allow_other,
+        )
+    except RuntimeError as e:
+        print(f"error: {e}", file=sys.stderr)
+        sys.exit(2)
+
+
 def build_parser():
     ap = argparse.ArgumentParser(prog="muse-cli", description="CLI for your personal muse.ai agent")
     ap.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -1871,6 +1892,21 @@ def build_parser():
     p.add_argument("--demo", action="store_true",
                    help="made-up data, no network")
     p.set_defaults(fn=cmd_acp)
+    p = sub.add_parser("mount", help="mount the personal VM root read-only via FUSE3",
+                       description="Mount your personal muse.ai VM root directory read-only using "
+                                   "FUSE3. Needs the optional `mount` extra "
+                                   "(`pip install 'muse-cli[mount]'` or `uv pip install 'muse-cli[mount]'`). "
+                                   "Runs in the foreground so Ctrl+C unmounts cleanly.")
+    p.add_argument("mountpoint", help="existing directory to mount onto")
+    p.add_argument("--cache-ttl", type=float, default=5.0,
+                   help="seconds to cache directory listings and file metadata (default: 5)")
+    p.add_argument("-f", "--foreground", action="store_true", default=True,
+                   help="stay in the foreground (accepted for compatibility; foreground is the default)")
+    p.add_argument("--allow-other", action="store_true",
+                   help="pass allow_other to FUSE (requires user_allow_other in /etc/fuse.conf)")
+    p.add_argument("--demo", action="store_true",
+                   help="mount a synthetic in-memory tree; never touches muse.ai")
+    p.set_defaults(fn=cmd_mount)
     sub.add_parser("status", help="VM, session count, unread, identity").set_defaults(fn=cmd_status)
     p = sub.add_parser("threads", help="list chats and side chats")
     p.add_argument("--all", dest="archived", action="store_true", help="include archived")

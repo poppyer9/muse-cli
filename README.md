@@ -305,6 +305,7 @@ muse-cli session-rename <id> "new title"
 muse-cli session-archive <id>                     # also: pin, unpin, unarchive, delete
 muse-cli seen <thread-id>
 muse-cli wake
+muse-cli mount <dir>                              # mount the VM root read-only via FUSE3 (`pip install 'muse-cli[mount]'`; `--cache-ttl`, `--allow-other`, `-f`, `--demo`)
 muse-cli raw <method> --body '{}'                 # escape hatch: any of 457 gateway methods (--param, --query, -o)
 ```
 
@@ -465,6 +466,7 @@ src/muse_cli/
   ice_tcp.py         ICE-TCP media transport for Cosmos calls
   audio.py           microphone capture for voice calls
   extras.py          installs the `voice` extra on the first call
+  mount.py           read-only FUSE3 mount for the VM filesystem (optional `mount` extra)
   update.py          daily update notice and `muse-cli update`
   skill.py           installs and refreshes the bundled agent skill
   routes.json        457 gateway methods extracted from the web client

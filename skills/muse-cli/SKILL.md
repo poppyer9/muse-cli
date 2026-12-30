@@ -222,6 +222,7 @@ muse-cli nodes                                          # paired devices
 muse-cli travelers                                      # saved traveler profiles
 muse-cli avatar                                         # avatar assets (--videos for avatar videos)
 muse-cli export-data -o DIR                             # full data export ZIP (can be hundreds of MB)
+muse-cli mount <dir>                                    # read-only FUSE3 VM mount (`pip install 'muse-cli[mount]'`; --cache-ttl, --allow-other, -f, --demo)
 ```
 
 Management (visible side effects, confirm with the user first when destructive):
@@ -307,6 +308,11 @@ commands above; use raw only for methods with no wrapper.
 - `export-data` writes the user's entire agent data (workspace, chats) to
   disk. It takes about 20 s for a few hundred MB. Run it only when asked, and
   keep the ZIP private.
+- `mount` projects the personal VM root directory read-only over FUSE3 and
+  requires the optional `mount` extra (`pip install 'muse-cli[mount]'` or
+  `uv pip install 'muse-cli[mount]'`). It supports `--cache-ttl`, `--allow-other`,
+  `-f`/`--foreground` (default), and `--demo`, unmounts cleanly on `Ctrl+C` or
+  `fusermount3 -u <dir>`, and rejects all writes with `EROFS`.
 - Running `muse-cli` with no command opens the full-screen app (or the plain
   chat without Bun) and blocks on the terminal. From an agent, always pass an explicit command such as `status` or
   `send`.

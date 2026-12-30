@@ -414,12 +414,80 @@ class MuseFSResilienceAndCliTest(unittest.TestCase):
                 mount.require_mfusepy()
 
     def test_cli_registers_mount_subcommand_without_requiring_mfusepy(self):
-        args = cli.build_parser().parse_args(["mount", "--demo", "--cache-ttl", "3", "-f", "mnt"])
-        self.assertEqual(args.cmd, "mount")
+        default_args = cli.build_parser().parse_args(["mount", "--demo", "mnt"])
+        self.assertEqual(default_args.cmd, "mount")
+        self.assertEqual(default_args.mountpoint, "mnt")
+        self.assertTrue(default_args.demo)
+        self.assertEqual(default_args.cache_ttl, 5.0)
+        self.assertFalse(default_args.foreground)
+
+        fg_args = cli.build_parser().parse_args(["mount", "--cache-ttl", "3", "-f", "mnt"])
+        self.assertEqual(fg_args.cache_ttl, 3.0)
+        self.assertTrue(fg_args.foreground)
+
+    def test_auth_error_writes_to_log_file_in_background_mode(self):
+        gw = FakeGateway()
+        def deny(*a, **kw):
+            raise AuthError("cookies expired")
+        gw.call_json = deny
+
+        base = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "tmp"))
+        created_base = not os.path.exists(base)
+        os.makedirs(base, exist_ok=True)
+        try:
+            with tempfile.TemporaryDirectory(prefix="muse-log-", dir=base) as tmpdir:
+                log_path = os.path.join(tmpdir, "mount.log")
+                fs = mount.MuseFS(gw=gw, cache_ttl=5.0, clock=FakeClock(), uid=1000, gid=1000,
+                                  log_file=log_path)
+                buf = io.StringIO()
+                with patch("sys.stderr", buf):
+                    with self.assertRaises(mount.FuseOSError) as ctx:
+                        fs.getattr("/AGENTS.md")
+                self.assertEqual(ctx.exception.errno, errno.EACCES)
+                self.assertEqual(buf.getvalue(), "")
+                with open(log_path, encoding="utf-8") as fh:
+                    text = fh.read()
+                self.assertIn("muse-cli auth export", text)
+                self.assertEqual(stat.S_IMODE(os.stat(log_path).st_mode), 0o600)
+        finally:
+            if created_base:
+                try:
+                    os.rmdir(base)
+                except OSError:
+                    pass
+
+    def test_run_umount_prefers_fusermount3_and_falls_back_to_umount(self):
+        ok = subprocess.CompletedProcess([], 0, "", "")
+        with patch.object(mount.shutil, "which", side_effect=lambda c: "/usr/bin/fusermount3" if c == "fusermount3" else None), \
+             patch.object(mount.subprocess, "run", return_value=ok) as mock_run:
+            mount.run_umount("mnt")
+        mock_run.assert_called_once_with(
+            ["/usr/bin/fusermount3", "-u", os.path.abspath("mnt")],
+            capture_output=True, text=True,
+        )
+
+        with patch.object(mount.shutil, "which", side_effect=lambda c: "/sbin/umount" if c == "umount" else None), \
+             patch.object(mount.subprocess, "run", return_value=ok) as mock_run:
+            mount.run_umount("mnt")
+        mock_run.assert_called_once_with(
+            ["/sbin/umount", os.path.abspath("mnt")],
+            capture_output=True, text=True,
+        )
+
+        fail = subprocess.CompletedProcess([], 1, "", "fusermount3: entry not found\n")
+        with patch.object(mount.shutil, "which", return_value="/usr/bin/fusermount3"), \
+             patch.object(mount.subprocess, "run", return_value=fail):
+            with self.assertRaisesRegex(RuntimeError, "entry not found"):
+                mount.run_umount("mnt")
+
+    def test_cli_umount_works_without_mfusepy(self):
+        args = cli.build_parser().parse_args(["umount", "mnt"])
+        self.assertEqual(args.cmd, "umount")
         self.assertEqual(args.mountpoint, "mnt")
-        self.assertTrue(args.demo)
-        self.assertEqual(args.cache_ttl, 3.0)
-        self.assertTrue(args.foreground)
+        with patch.object(mount, "FUSE", None), \
+             patch.object(mount, "run_umount") as mock_umount:
+            cli.cmd_umount(args)
+        mock_umount.assert_called_once_with("mnt")
 
     def test_demo_gateway_serves_tree_and_chunks(self):
         gw = mount.DemoGateway(max_read_chunk=8)
@@ -445,25 +513,19 @@ class LiveFuse3DemoMountTest(unittest.TestCase):
         os.makedirs(base, exist_ok=True)
         try:
             with tempfile.TemporaryDirectory(prefix="muse-fuse-smoke-", dir=base) as mnt:
-                proc = subprocess.Popen(
+                res = subprocess.run(
                     [sys.executable, "-m", "muse_cli", "mount", "--demo", mnt],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
+                    capture_output=True,
                     text=True,
+                    timeout=5,
                 )
-                mounted = False
+                if res.returncode != 0:
+                    self.skipTest(f"fusermount3 unavailable in this environment: {res.stderr.strip()}")
                 try:
                     deadline = time.monotonic() + 5.0
-                    while time.monotonic() < deadline:
-                        if proc.poll() is not None:
-                            _, err = proc.communicate(timeout=2)
-                            self.skipTest(f"fusermount3 unavailable in this environment: {err.strip()}")
-                        if os.path.ismount(mnt):
-                            mounted = True
-                            break
+                    while time.monotonic() < deadline and not os.path.ismount(mnt):
                         time.sleep(0.05)
-                    if not mounted:
-                        self.fail("mountpoint did not mount within 5s")
+                    self.assertTrue(os.path.ismount(mnt), "mountpoint did not mount within 5s")
 
                     names = sorted(os.listdir(mnt))
                     self.assertIn("AGENTS.md", names)
@@ -483,21 +545,21 @@ class LiveFuse3DemoMountTest(unittest.TestCase):
                         with open(os.path.join(mnt, "AGENTS.md"), "wb"):
                             pass
                     self.assertEqual(ctx.exception.errno, errno.EROFS)
+
+                    um = subprocess.run(
+                        [sys.executable, "-m", "muse_cli", "umount", mnt],
+                        capture_output=True,
+                        text=True,
+                        timeout=5,
+                    )
+                    self.assertEqual(um.returncode, 0, um.stderr)
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline and os.path.ismount(mnt):
+                        time.sleep(0.05)
+                    self.assertFalse(os.path.ismount(mnt))
                 finally:
-                    if mounted:
-                        subprocess.run(["fusermount3", "-u", mnt], check=False, timeout=5)
-                    if proc.poll() is None:
-                        proc.terminate()
-                        try:
-                            proc.wait(timeout=5)
-                        except subprocess.TimeoutExpired:
-                            proc.kill()
-                            proc.wait(timeout=5)
                     if os.path.ismount(mnt):
                         subprocess.run(["fusermount3", "-uz", mnt], check=False, timeout=5)
-                    for stream in (proc.stdout, proc.stderr):
-                        if stream is not None:
-                            stream.close()
         finally:
             if created_base:
                 try:

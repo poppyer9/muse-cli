@@ -4,8 +4,10 @@ import datetime
 import errno
 import os
 import posixpath
+import shutil
 import signal
 import stat
+import subprocess
 import sys
 import threading
 import time
@@ -33,6 +35,7 @@ INSTALL_HINT = (
     "Install it with: pip install 'muse-cli[mount]' "
     "(or: uv pip install 'muse-cli[mount]')"
 )
+DEFAULT_LOG_FILE = os.path.join(os.path.expanduser("~/.config/muse-cli"), "mount.log")
 _TRANSIENT_ERRORS = (GatewayError, OSError, TimeoutError, CurlError)
 
 
@@ -102,7 +105,7 @@ class MuseFS(Operations):
     use_ns = True
 
     def __init__(self, gw_factory=None, gw=None, cache_ttl=5.0, negative_ttl=2.0,
-                 clock=time.monotonic, uid=None, gid=None):
+                 clock=time.monotonic, uid=None, gid=None, log_file=None):
         self._gw_factory = gw_factory
         self._gw = gw
         self._cache_ttl = float(cache_ttl)
@@ -110,9 +113,30 @@ class MuseFS(Operations):
         self._clock = clock
         self._uid = os.getuid() if uid is None else uid
         self._gid = os.getgid() if gid is None else gid
+        self._log_file = os.path.abspath(log_file) if log_file else None
         self._lock = threading.Lock()
         self._stat_cache = {}
         self._dir_cache = {}
+
+    def _log(self, message):
+        if not self._log_file:
+            print(f"muse-cli mount: {message}", file=sys.stderr)
+            return
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        line = f"{stamp} muse-cli mount: {message}\n".encode("utf-8", "replace")
+        try:
+            parent = os.path.dirname(self._log_file)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            fd = os.open(self._log_file, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+            except (AttributeError, OSError):
+                pass
+            with os.fdopen(fd, "ab") as fh:
+                fh.write(line)
+        except OSError:
+            pass
 
     def _close_gw_locked(self):
         gw = self._gw
@@ -128,7 +152,7 @@ class MuseFS(Operations):
             self._close_gw_locked()
 
     def _handle_auth_error(self, err):
-        print(f"muse-cli mount: auth error ({err}); run `muse-cli auth export`", file=sys.stderr)
+        self._log(f"auth error ({err}); run `muse-cli auth export`")
         raise FuseOSError(errno.EACCES) from None
 
     def _ensure_gw_locked(self):
@@ -141,7 +165,7 @@ class MuseFS(Operations):
         except AuthError as e:
             self._handle_auth_error(e)
         except _TRANSIENT_ERRORS as e:
-            print(f"muse-cli mount: reconnect failed ({error_text(e)})", file=sys.stderr)
+            self._log(f"reconnect failed ({error_text(e)})")
             raise FuseOSError(errno.EIO) from None
         return self._gw
 
@@ -402,13 +426,16 @@ class DemoGateway:
         pass
 
 
-def run_mount(mountpoint, gw_factory, cache_ttl=5.0, foreground=True, allow_other=False):
+def run_mount(mountpoint, gw_factory, cache_ttl=5.0, foreground=False,
+              allow_other=False, log_file=None):
     fuse_cls = require_mfusepy()
     mountpoint = os.path.abspath(mountpoint)
     if not os.path.isdir(mountpoint):
         raise RuntimeError(f"mountpoint is not an existing directory: {mountpoint}")
 
-    ops = MuseFS(gw_factory=gw_factory, cache_ttl=cache_ttl)
+    if not foreground and log_file is None:
+        log_file = DEFAULT_LOG_FILE
+    ops = MuseFS(gw_factory=gw_factory, cache_ttl=cache_ttl, log_file=log_file)
     opts = {
         "ro": True,
         "foreground": bool(foreground),
@@ -431,3 +458,18 @@ def run_mount(mountpoint, gw_factory, cache_ttl=5.0, foreground=True, allow_othe
         if prev_sigterm is not None:
             signal.signal(signal.SIGTERM, prev_sigterm)
         ops.close()
+
+
+def run_umount(mountpoint):
+    mountpoint = os.path.abspath(mountpoint)
+    for binary, args in (("fusermount3", ["-u"]), ("fusermount", ["-u"]), ("umount", [])):
+        exe = shutil.which(binary)
+        if exe:
+            cmd = [exe, *args, mountpoint]
+            break
+    else:
+        raise RuntimeError("no unmount command found (tried fusermount3, fusermount, umount)")
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        msg = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
+        raise RuntimeError(msg)

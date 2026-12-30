@@ -61,8 +61,9 @@ Noise-XX WebSocket to the user's personal VM, carrying protobuf envelopes.
   environment (pip, or uv for a uv tool) the first time a call needs it. The
   installers already ask for `muse-cli[voice]` and fall back to the base
   package.
-- `src/muse_cli/mount.py`: read-only FUSE3 mount for the personal VM root
-  directory (`muse-cli mount`, optional `mount` extra).
+- `src/muse_cli/mount.py`: read-only FUSE3 mount (`muse-cli mount` /
+  `muse-cli umount`, optional `mount` extra; daemonizes by default and logs to
+  `~/.config/muse-cli/mount.log`).
 - `src/muse_cli/update.py`: daily PyPI update notice and `muse-cli update`,
   which also refreshes an installed skill.
 - `src/muse_cli/skill.py`: copies the bundled `SKILL.md` to

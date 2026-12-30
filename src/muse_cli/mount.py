@@ -35,7 +35,6 @@ INSTALL_HINT = (
     "Install it with: pip install 'muse-cli[mount]' "
     "(or: uv pip install 'muse-cli[mount]')"
 )
-DEFAULT_LOG_FILE = os.path.join(os.path.expanduser("~/.config/muse-cli"), "mount.log")
 _TRANSIENT_ERRORS = (GatewayError, OSError, TimeoutError, CurlError)
 
 
@@ -433,9 +432,11 @@ def run_mount(mountpoint, gw_factory, cache_ttl=5.0, foreground=False,
     if not os.path.isdir(mountpoint):
         raise RuntimeError(f"mountpoint is not an existing directory: {mountpoint}")
 
-    if not foreground and log_file is None:
-        log_file = DEFAULT_LOG_FILE
-    ops = MuseFS(gw_factory=gw_factory, cache_ttl=cache_ttl, log_file=log_file)
+    ops = MuseFS(
+        gw_factory=gw_factory,
+        cache_ttl=cache_ttl,
+        log_file=None if foreground else log_file,
+    )
     opts = {
         "ro": True,
         "foreground": bool(foreground),

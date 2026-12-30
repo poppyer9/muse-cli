@@ -1812,14 +1812,13 @@ def cmd_mount(args):
             cfg = load_config()
             cfg["cookies_file"] = os.path.abspath(cfg["cookies_file"])
             gw_factory = lambda: connect(cfg)
-        log_file = None if args.foreground else os.path.join(CONFIG_DIR, "mount.log")
         mount.run_mount(
             args.mountpoint,
             gw_factory=gw_factory,
             cache_ttl=args.cache_ttl,
             foreground=args.foreground,
             allow_other=args.allow_other,
-            log_file=log_file,
+            log_file=os.path.join(CONFIG_DIR, "mount.log"),
         )
     except RuntimeError as e:
         print(f"error: {e}", file=sys.stderr)

@@ -687,7 +687,7 @@ class Server:
     wait = WAIT
 
     def __init__(self, send, clock=time.monotonic, connect=None, cfg=None, settle=None,
-                 cwd_file=None, stream_connect=None, stream_debounce=STREAM_DEBOUNCE, max_wait=MAX_WAIT,
+                 cwd_file=None, stream_connect=None, stream_debounce=STREAM_DEBOUNCE, max_wait=MAX_WAIT, tap=None,
                  alias_file=None):
         self.send = send
         self.clock = clock
@@ -699,6 +699,7 @@ class Server:
         self.max_wait = max_wait
         self._stream = _ChatStream(self.config, stream_connect) if stream_connect is not None else None
         self._stream_switch_at = None
+        self._tap = tap
         self._alias_file = alias_file
         self._aliases = {}
         self._aliases_rev = {}
@@ -753,6 +754,8 @@ class Server:
                 self._stream.reset_auth()
                 if self.sessions:
                     self._request_stream_sync(immediate=True)
+            if self._tap is not None:
+                self._tap.start()
         return self._gw
 
     def _clear_reconnect(self):
@@ -805,6 +808,8 @@ class Server:
         self._loads.clear()
         if self._stream is not None:
             self._stream.close()
+        if self._tap is not None:
+            self._tap.close()
         self.drop_gw()
 
     def _set_wake(self, fn):
@@ -1253,6 +1258,8 @@ class Server:
             st = _SessionState(acp_id, self._resolve_gw_sid(acp_id))
             self.sessions[acp_id] = st
         self._last_session_id = acp_id
+        if self._tap is not None:
+            self._tap.watch_session(gw_sid)
         self._sync_idle_drop()
         return st
 
@@ -1681,6 +1688,8 @@ class Server:
         if load.cwd is not None:
             self._set_cwd(acp_id, load.cwd)
         self._last_session_id = acp_id
+        if self._tap is not None:
+            self._tap.watch_session(gw_sid)
         self._sync_idle_drop()
         self._request_stream_sync(immediate=False)
         title = self.titles.get(acp_id)
@@ -1793,6 +1802,8 @@ class Server:
         st = self._ensure_session(acp_id)
         # A form can outlive end_turn while the user considers a quick reply.
         self._clear_session_requests(acp_id)
+        if self._tap is not None:
+            self._tap.watch_session(gw_sid)
         self._finish_turn(st, stop_reason="cancelled")
         st.floor = max(st.floor, baseline)
         st.primed = True
@@ -2354,6 +2365,9 @@ def main_cmd(args):
     demo = getattr(args, "demo", False) or os.environ.get("MUSE_CLI_DEMO") == "1"
     writer = bridge.Writer(bridge.isolate_stdout())
     server = make_server(writer.send, demo=demo)
+    if not demo:
+        from . import event_tap
+        server._tap = event_tap.from_env(server.config)
     try:
         serve(server, bridge.isolate_stdin())
     finally:

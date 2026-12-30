@@ -1259,7 +1259,7 @@ class Server:
             self.sessions[acp_id] = st
         self._last_session_id = acp_id
         if self._tap is not None:
-            self._tap.watch_session(gw_sid)
+            self._tap.watch_session(st.gw_sid)
         self._sync_idle_drop()
         return st
 
@@ -1802,8 +1802,6 @@ class Server:
         st = self._ensure_session(acp_id)
         # A form can outlive end_turn while the user considers a quick reply.
         self._clear_session_requests(acp_id)
-        if self._tap is not None:
-            self._tap.watch_session(gw_sid)
         self._finish_turn(st, stop_reason="cancelled")
         st.floor = max(st.floor, baseline)
         st.primed = True

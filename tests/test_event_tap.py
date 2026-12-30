@@ -13,6 +13,7 @@ class FakeSubGW:
     def __init__(self, records=None):
         self.records = records or []
         self.calls = []
+        self.emitted = threading.Event()
         self.closed = threading.Event()
 
     def subscribe_raw(self, method, path_params=None, body=None, query=None,
@@ -22,6 +23,7 @@ class FakeSubGW:
         for rec in self.records:
             if on_record:
                 on_record(json.dumps(rec).encode("utf-8"))
+        self.emitted.set()
         self.closed.wait(timeout=2.0)
         return []
 
@@ -65,18 +67,17 @@ class EventTapTest(unittest.TestCase):
                 gws.append(gw)
                 return gw
 
-            tap = event_tap.EventTap(str(log_path), lambda: {"node_id": "n"}, connect_fn=connect, max_bytes=400)
+            tap = event_tap.EventTap(str(log_path), lambda: {"node_id": "n"}, connect_fn=connect, max_bytes=800)
             tap.start()
-            # Wait briefly for initial connect writes.
-            for _ in range(40):
-                if log_path.exists() and len(gws) >= 3:
+            for _ in range(100):
+                if len(gws) >= 3 and all(g.emitted.is_set() for g in gws[:3]):
                     break
-                threading.Event().wait(0.02)
+                threading.Event().wait(0.01)
             tap.watch_session("side-42")
-            for _ in range(40):
-                if len(gws) >= 4:
+            for _ in range(100):
+                if len(gws) >= 4 and gws[3].emitted.is_set():
                     break
-                threading.Event().wait(0.02)
+                threading.Event().wait(0.01)
             tap.close()
 
             self.assertTrue(log_path.exists())
@@ -107,7 +108,12 @@ class EventTapTest(unittest.TestCase):
 
         class MiniGW:
             def call_json(self, method, path_params=None, body=None, query=None, timeout=None):
+                if method == "session.start":
+                    return {"session_id": "new-1"}
                 return {"chat_events": []}
+
+            def _open(self, method, path_params=None, body=None, query=None):
+                return 1
 
             def close(self):
                 pass
@@ -119,6 +125,13 @@ class EventTapTest(unittest.TestCase):
         self.assertEqual(events, [])
         srv.handle_line(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "session/load", "params": {"sessionId": "s1"}}))
         self.assertEqual(events, [("start",), ("watch", "s1")])
+        srv.handle_line(json.dumps({"jsonrpc": "2.0", "id": 3, "method": "session/new", "params": {}}))
+        self.assertEqual(events[-1], ("watch", "new-1"))
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 4, "method": "session/prompt",
+            "params": {"sessionId": "main", "prompt": [{"type": "text", "text": "hi"}]},
+        }))
+        self.assertEqual(events[-1], ("watch", None))
         srv.close()
         self.assertEqual(events[-1], ("close",))
 

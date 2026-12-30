@@ -33,7 +33,7 @@ class FakeSubGW:
 
 class EventTapTest(unittest.TestCase):
     def test_resolve_log_path_supports_default_off_and_custom_path(self):
-        self.assertEqual(event_tap.resolve_log_path("", "/cfg"), "/cfg/acp-events.jsonl")
+        self.assertIsNone(event_tap.resolve_log_path("", "/cfg"))
         self.assertEqual(event_tap.resolve_log_path("1", "/cfg"), "/cfg/acp-events.jsonl")
         self.assertIsNone(event_tap.resolve_log_path("0", "/cfg"))
         self.assertIsNone(event_tap.resolve_log_path("false", "/cfg"))

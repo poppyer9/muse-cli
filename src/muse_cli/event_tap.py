@@ -1,10 +1,11 @@
-"""Opt-out background event logger for `muse-cli acp` (fork-only diagnostic).
+"""Opt-in background event logger for `muse-cli acp` (fork-only diagnostic).
 
 Opens dedicated read-only Gateway subscriptions (`activity.subscribe`,
 `computer.subscribe`, and `chat.subscribe` following the active session) so
 they never share a Noise decryptor with `acp.Server._gw`. Writes timestamped
 JSONL to `~/.config/muse-cli/acp-events.jsonl` (mode 0600, rotates once at
-10 MB to `.1`). Set `MUSE_ACP_EVENT_LOG=0` to disable, or pass a file path.
+10 MB to `.1`). Disabled by default; set `MUSE_ACP_EVENT_LOG=1` (or a file
+path) to enable.
 """
 import datetime
 import json
@@ -27,7 +28,7 @@ def resolve_log_path(env_val=None, config_dir=None):
     raw = os.environ.get("MUSE_ACP_EVENT_LOG") if env_val is None else env_val
     base = cli.CONFIG_DIR if config_dir is None else config_dir
     if raw is None or not raw.strip():
-        return os.path.join(base, "acp-events.jsonl")
+        return None
     val = raw.strip()
     if val.lower() in _OFF:
         return None

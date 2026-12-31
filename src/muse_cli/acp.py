@@ -1242,11 +1242,9 @@ class Server:
                     }
                     if content is not None:
                         update["content"] = content
-                    effective_kind = kind
                 else:
-                    prev_status, prev_title, prev_kind, prev_subtitle = prev
-                    effective_kind = kind if kind != "other" else prev_kind
-                    if (status, title, effective_kind, subtitle) == prev:
+                    prev_status, prev_title, prev_subtitle = prev
+                    if (status, title, subtitle) == prev:
                         continue
                     update = {
                         "sessionUpdate": "tool_call_update",
@@ -1256,13 +1254,11 @@ class Server:
                         update["status"] = status
                     if title != prev_title:
                         update["title"] = title
-                    if effective_kind != prev_kind:
-                        update["kind"] = effective_kind
                     if content is not None and subtitle != prev_subtitle:
                         update["content"] = content
                     if len(update) == 2:
                         continue
-                st.emitted_tools[call_id] = (status, title, effective_kind, subtitle)
+                st.emitted_tools[call_id] = (status, title, subtitle)
                 while len(st.emitted_tools) > MAX_TOOLS:
                     st.emitted_tools.pop(next(iter(st.emitted_tools)))
                 self._update(st.acp_id, update)

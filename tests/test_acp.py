@@ -5291,7 +5291,7 @@ class LiveStreamTest(unittest.TestCase):
                 "sessionUpdate": "tool_call",
                 "toolCallId": "ga-1",
                 "title": 'Searching the web for "bilibili"',
-                "kind": "search",
+                "kind": "other",
                 "status": "in_progress",
             })
             self.assertEqual(tool_updates[1], {
@@ -5426,8 +5426,8 @@ class LiveStreamTest(unittest.TestCase):
             ]
             self.assertEqual([u["toolCallId"] for u in updates], ["ga-sub", "ga-page", "ga-sub", "ga-page"])
             self.assertEqual(updates[0]["title"], "[subagent] Searching docs")
-            self.assertEqual(updates[0]["kind"], "search")
-            self.assertEqual(updates[1]["kind"], "fetch")
+            self.assertEqual(updates[0]["kind"], "other")
+            self.assertEqual(updates[1]["kind"], "other")
             self.assertEqual(updates[2], {
                 "sessionUpdate": "tool_call_update",
                 "toolCallId": "ga-sub",
@@ -5440,7 +5440,6 @@ class LiveStreamTest(unittest.TestCase):
                 "toolCallId": "ga-page",
                 "status": "completed",
                 "title": "Updated MEMORY.md",
-                "kind": "edit",
                 "content": [{"type": "content", "content": {"type": "text", "text": "1 file changed"}}],
             })
 

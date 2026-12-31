@@ -490,19 +490,6 @@ def _extract_delta_done_text(payload, match_id):
     return ""
 
 
-def _tool_kind(icon, title):
-    if icon == "web_search":
-        return "search"
-    if icon == "file_updated":
-        return "edit"
-    low = title.lower()
-    if low.startswith(("searching ", "found ")):
-        return "search"
-    if low.startswith(("opening page ", "opened ")):
-        return "fetch"
-    return "other"
-
-
 def _normalize_goal_action(action):
     if not isinstance(action, dict):
         return None
@@ -515,8 +502,10 @@ def _normalize_goal_action(action):
     title = bridge._plain(title.removeprefix("Running:"))
     if not title:
         return None
-    icon = str(action.get("icon") or "").strip().lower()
-    kind = _tool_kind(icon, title)
+    # Gateway goal_actions carry no structured rawInput; emitting "search",
+    # "fetch", or "edit" makes ACP clients route the call to specialized cards
+    # (e.g. Grep/WebFetch/Edit) that stall on missing input keys.
+    kind = "other"
     if _pos_int(action.get("agent_depth")):
         title = f"[subagent] {title}"
     raw_status = str(action.get("status") or "").strip().upper()

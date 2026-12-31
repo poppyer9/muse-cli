@@ -117,7 +117,9 @@ chat / feed / goals / ideas / sessions / ...
       `details.activity_thread_agent_id` matches the `agent_id` returned by
       `chat.subscribe`'s handshake `res` frame, allowing exact per-session
       correlation. `muse-cli acp` emits these as ACP `tool_call` /
-      `tool_call_update` notifications.
+      `tool_call_update` notifications with `kind: "other"` (since
+      `goal_actions` carry no structured `rawInput`, avoiding specialized UI
+      cards that stall when required input keys are absent).
     - `computer.subscribe`: emits an initial `computer.updated` snapshot and
       stays silent during ordinary shell/file turns.
   - `send` still polls `chat.history` instead of opening a subscription.

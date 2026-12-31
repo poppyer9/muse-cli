@@ -88,6 +88,8 @@ class EventTapTest(unittest.TestCase):
                     all_lines.extend(json.loads(line) for line in p.read_text(encoding="utf-8").splitlines() if line.strip())
             sources = {row["source"] for row in all_lines}
             self.assertEqual(sources, {"activity.subscribe", "computer.subscribe", "chat.subscribe"})
+            activity_bodies = [body for gw in gws for method, body in gw.calls if method == "activity.subscribe"]
+            self.assertEqual(activity_bodies, [{"capabilities": list(event_tap.ACTIVITY_CAPABILITIES)}])
             chat_sessions = {row["session"] for row in all_lines if row["source"] == "chat.subscribe"}
             self.assertIn("main", chat_sessions)
             self.assertIn("side-42", chat_sessions)

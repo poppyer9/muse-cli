@@ -19,6 +19,7 @@ from .gateway import AuthError, error_text
 
 MAX_LOG_BYTES = 10 * 1024 * 1024
 BACKOFF_MAX = 60
+ACTIVITY_CAPABILITIES = ["ACTIVITY_FEED_GOALS", "ACTIVITY_FEED_GOAL_ACTIONS_LAZY"]
 _OFF = ("0", "false", "no", "off")
 _ON = ("1", "true", "yes", "on")
 _UNSET = object()
@@ -215,8 +216,11 @@ class EventTap:
                 return
             self._started = True
             print(f"[event-tap] logging VM events to {self.log_path} (MUSE_ACP_EVENT_LOG=0 to disable)", file=sys.stderr)
-            for source in ("activity.subscribe", "computer.subscribe"):
-                w = _StreamWorker(source, {}, self.cfg_fn, self.connect_fn, self.writer, None)
+            for source, body in (
+                ("activity.subscribe", {"capabilities": list(ACTIVITY_CAPABILITIES)}),
+                ("computer.subscribe", {}),
+            ):
+                w = _StreamWorker(source, body, self.cfg_fn, self.connect_fn, self.writer, None)
                 self._global_workers.append(w)
                 w.start()
             sid = None if self._chat_sid is _UNSET else self._chat_sid

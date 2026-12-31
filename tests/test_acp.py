@@ -224,9 +224,19 @@ class SessionLifecycleTest(unittest.TestCase):
                 "jsonrpc": "2.0", "id": 1, "method": "session/new",
                 "params": {"cwd": "/repo/src"},
             }))
+            sid1 = writer.by_id(1)[0]["result"]["sessionId"]
             srv.handle_line(json.dumps({
                 "jsonrpc": "2.0", "id": 2, "method": "session/new",
                 "params": {"cwd": "/repo/tests"},
+            }))
+            sid2 = writer.by_id(2)[0]["result"]["sessionId"]
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 20, "method": "session/prompt",
+                "params": {"sessionId": sid1, "prompt": [{"type": "text", "text": "src"}]},
+            }))
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 21, "method": "session/prompt",
+                "params": {"sessionId": sid2, "prompt": [{"type": "text", "text": "tests"}]},
             }))
             gw.sessions = [
                 {"session_id": "main-uuid", "title": "Main", "is_primary": True,
@@ -246,7 +256,7 @@ class SessionLifecycleTest(unittest.TestCase):
             }))
             self.assertEqual(
                 [(s["sessionId"], s["cwd"]) for s in writer.by_id(3)[0]["result"]["sessions"]],
-                [("side-2", "/repo/tests")],
+                [(sid2, "/repo/tests")],
             )
             # Trailing slash matches normalized stored cwd without relabeling.
             srv.handle_line(json.dumps({
@@ -255,7 +265,7 @@ class SessionLifecycleTest(unittest.TestCase):
             }))
             self.assertEqual(
                 [(s["sessionId"], s["cwd"]) for s in writer.by_id(4)[0]["result"]["sessions"]],
-                [("side-1", "/repo/src")],
+                [(sid1, "/repo/src")],
             )
             # Non-matching filter returns an empty list.
             srv.handle_line(json.dumps({
@@ -273,8 +283,8 @@ class SessionLifecycleTest(unittest.TestCase):
             self.assertEqual(by_id, {
                 "main": os.getcwd(),
                 "web-1": os.getcwd(),
-                "side-1": "/repo/src",
-                "side-2": "/repo/tests",
+                sid1: "/repo/src",
+                sid2: "/repo/tests",
             })
 
             # Invalid/relative cwd values fail with -32602.
@@ -297,39 +307,187 @@ class SessionLifecycleTest(unittest.TestCase):
                 connect=lambda cfg: gw,
                 cfg={"node_id": "test-node", "cookies_file": ""},
                 cwd_file=cwd_file,
+                alias_file=None,
             )
+            srv2._aliases = dict(srv._aliases)
+            srv2._aliases_rev = dict(srv._aliases_rev)
             srv2.handle_line(json.dumps({
                 "jsonrpc": "2.0", "id": 10, "method": "session/list",
                 "params": {"cwd": "/repo/src"},
             }))
             self.assertEqual(
                 [(s["sessionId"], s["cwd"]) for s in writer2.by_id(10)[0]["result"]["sessions"]],
-                [("side-1", "/repo/src")],
+                [(sid1, "/repo/src")],
             )
 
             # Deleting a session removes its persisted cwd mapping.
             srv2.handle_line(json.dumps({
                 "jsonrpc": "2.0", "id": 11, "method": "session/delete",
-                "params": {"sessionId": "side-1"},
+                "params": {"sessionId": sid1},
             }))
             saved = json.loads(Path(cwd_file).read_text(encoding="utf-8"))
-            self.assertNotIn("side-1", saved)
-            self.assertEqual(saved["side-2"], "/repo/tests")
+            self.assertNotIn(sid1, saved)
+            self.assertEqual(saved[sid2], "/repo/tests")
 
-    def test_session_new_creates_side_chat_with_static_model_option(self):
+    def test_session_list_omits_title_for_untitled_side_chats(self):
         gw = FakeGW()
+        gw.sessions = [
+            {"session_id": "main-uuid", "title": None, "is_primary": True,
+             "is_thread": False, "pinned": False, "archived": False, "updated_at_ms": 1700000100000},
+            {"session_id": "empty-1", "title": None, "is_thread": True, "pinned": False,
+             "archived": False, "updated_at_ms": 1700000200000},
+            {"session_id": "empty-2", "title": "   ", "is_thread": True, "pinned": False,
+             "archived": False, "updated_at_ms": 1700000150000},
+            {"session_id": "titled-1", "title": "Real chat", "is_thread": True, "pinned": False,
+             "archived": False, "updated_at_ms": 1700000050000},
+        ]
         srv, _, _, writer = make_server(gw=gw)
         srv.handle_line(json.dumps({
             "jsonrpc": "2.0",
-            "id": 11,
+            "id": 10,
+            "method": "session/list",
+            "params": {"cwd": "/home/user/repo"},
+        }))
+        sessions = {s["sessionId"]: s for s in writer.by_id(10)[0]["result"]["sessions"]}
+        self.assertEqual(sessions["main"]["title"], "main chat")
+        self.assertEqual(sessions["titled-1"]["title"], "Real chat")
+        self.assertNotIn("title", sessions["empty-1"])
+        self.assertNotIn("title", sessions["empty-2"])
+        self.assertNotIn("empty-1", srv.titles)
+        self.assertNotIn("empty-2", srv.titles)
+
+    def test_session_new_is_lazy_until_first_prompt_and_persists_alias(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            alias_file = os.path.join(tmp, "acp-sessions.json")
+            gw = FakeGW()
+            writer = FakeWriter()
+            clock = Clock()
+            connect_calls = []
+
+            def connect(cfg):
+                connect_calls.append(cfg)
+                return gw
+
+            srv = acp.Server(
+                writer.send,
+                clock=clock,
+                connect=connect,
+                cfg={"node_id": "test-node", "cookies_file": ""},
+                settle=2.0,
+                alias_file=alias_file,
+            )
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "session/new",
+                "params": {"cwd": "/home/user/repo"},
+            }))
+            result = writer.by_id(11)[0]["result"]
+            lazy_id = result["sessionId"]
+            self.assertTrue(lazy_id.startswith("acp-"))
+            self.assertEqual(result["configOptions"][0]["id"], "model")
+            self.assertEqual(result["configOptions"][0]["currentValue"], "muse/muse")
+            self.assertEqual(result["configOptions"][0]["options"], [{"value": "muse/muse", "name": "Muse"}])
+            # No Gateway connection, no session.start, no alias file yet.
+            self.assertEqual(connect_calls, [])
+            self.assertEqual(gw.calls, [])
+            self.assertFalse(os.path.exists(alias_file))
+
+            # Loading or ticking a lazy session must not hit the Gateway or leak main chat.
+            gw.events[None] = [ev(1, "assistant", "main secret")]
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "session/load",
+                "params": {"sessionId": lazy_id, "cwd": "/home/user/repo"},
+            }))
+            self.assertEqual(writer.by_id(12)[0]["result"], {"configOptions": acp.STATIC_MODEL_OPTION})
+            self.assertEqual(writer.updates(lazy_id), [])
+            clock.advance(srv.idle_poll + 1)
+            srv.tick()
+            self.assertEqual(connect_calls, [])
+
+            # First prompt materializes side-1 and persists alias.
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "session/prompt",
+                "params": {"sessionId": lazy_id, "prompt": [{"type": "text", "text": "hello"}]},
+            }))
+            self.assertIn("session.start", [m for m, _ in gw.calls])
+            self.assertEqual(gw.opened[-1][0], "chat.stream")
+            self.assertEqual(gw.opened[-1][1]["session_id"], "side-1")
+            with open(alias_file, encoding="utf-8") as fh:
+                self.assertEqual(json.load(fh), {lazy_id: "side-1"})
+
+            gw.events["side-1"] = [ev(1, "assistant", "hi back", session_id="side-1")]
+            clock.advance(srv.send_poll)
+            srv.tick()
+            clock.advance(srv.settle)
+            srv.tick()
+            self.assertEqual(writer.by_id(13)[0]["result"], {"stopReason": "end_turn"})
+
+            # Restarted server sharing alias_file resolves lazy_id back to side-1.
+            gw.sessions = [{"session_id": "side-1", "title": "Hello chat", "is_thread": True}]
+            writer2 = FakeWriter()
+            srv2 = acp.Server(
+                writer2.send,
+                clock=clock,
+                connect=connect,
+                cfg={"node_id": "test-node", "cookies_file": ""},
+                alias_file=alias_file,
+            )
+            srv2.handle_line(json.dumps({
+                "jsonrpc": "2.0",
+                "id": 20,
+                "method": "session/list",
+                "params": {"cwd": "/home/user/repo"},
+            }))
+            listed = writer2.by_id(20)[0]["result"]["sessions"]
+            self.assertEqual([s["sessionId"] for s in listed], [lazy_id])
+            srv2.handle_line(json.dumps({
+                "jsonrpc": "2.0",
+                "id": 21,
+                "method": "session/load",
+                "params": {"sessionId": lazy_id, "cwd": "/home/user/repo"},
+            }))
+            texts = [u["update"]["content"]["text"] for u in writer2.updates(lazy_id)
+                     if u["update"]["sessionUpdate"] == "agent_message_chunk"]
+            self.assertEqual(texts, ["hi back"])
+
+            # Deleting removes side-1 on Gateway and drops the alias.
+            srv2.handle_line(json.dumps({
+                "jsonrpc": "2.0",
+                "id": 22,
+                "method": "session/delete",
+                "params": {"sessionId": lazy_id},
+            }))
+            self.assertEqual(writer2.by_id(22)[0]["result"], {})
+            self.assertEqual(gw.sessions, [])
+            with open(alias_file, encoding="utf-8") as fh:
+                self.assertEqual(json.load(fh), {})
+
+    def test_session_delete_on_unused_lazy_session_skips_gateway(self):
+        gw = FakeGW()
+        connect_calls = []
+        srv, _, _, writer = make_server(connect=lambda cfg: (connect_calls.append(cfg) or gw))
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0",
+            "id": 1,
             "method": "session/new",
             "params": {"cwd": "/home/user/repo"},
         }))
-        result = writer.by_id(11)[0]["result"]
-        self.assertEqual(result["sessionId"], "side-1")
-        self.assertEqual(result["configOptions"][0]["id"], "model")
-        self.assertEqual(result["configOptions"][0]["currentValue"], "muse/muse")
-        self.assertEqual(result["configOptions"][0]["options"], [{"value": "muse/muse", "name": "Muse"}])
+        lazy_id = writer.by_id(1)[0]["result"]["sessionId"]
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/delete",
+            "params": {"sessionId": lazy_id},
+        }))
+        self.assertEqual(writer.by_id(2)[0]["result"], {})
+        self.assertNotIn(lazy_id, srv.sessions)
+        self.assertEqual(connect_calls, [])
+        self.assertEqual(gw.calls, [])
 
     def test_session_delete_refuses_main_and_deletes_side_chat(self):
         gw = FakeGW()
@@ -944,7 +1102,12 @@ class ResourceLinkAndErrorTest(unittest.TestCase):
             CurlECode.BAD_FUNCTION_ARGUMENT,
         )
         srv.handle_line(json.dumps({
-            "jsonrpc": "2.0", "id": 1, "method": "session/new", "params": {"cwd": "/x"},
+            "jsonrpc": "2.0", "id": 10, "method": "session/new", "params": {"cwd": "/x"},
+        }))
+        lazy_id = writer.by_id(10)[0]["result"]["sessionId"]
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+            "params": {"sessionId": lazy_id, "prompt": [{"type": "text", "text": "hi"}]},
         }))
         err = writer.by_id(1)[0]["error"]
         self.assertEqual(err["code"], -32002)
@@ -958,7 +1121,8 @@ class ResourceLinkAndErrorTest(unittest.TestCase):
             CurlECode.OPERATION_TIMEDOUT,
         )
         srv.handle_line(json.dumps({
-            "jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": "/x"},
+            "jsonrpc": "2.0", "id": 2, "method": "session/prompt",
+            "params": {"sessionId": lazy_id, "prompt": [{"type": "text", "text": "hi"}]},
         }))
         err2 = writer.by_id(2)[0]["error"]
         self.assertEqual(err2["code"], -32003)
@@ -1448,8 +1612,13 @@ class ResourceLinkAndErrorTest(unittest.TestCase):
         self.assertNotIn("updatedAt", s1)
         self.assertIsNotNone(srv._gw)
 
+        srv.handle_line(json.dumps({"jsonrpc": "2.0", "id": 10, "method": "session/new", "params": {"cwd": "/x"}}))
+        lazy_id = writer.by_id(10)[0]["result"]["sessionId"]
         with patch.object(acp.cli, "start_session", return_value=None):
-            srv.handle_line(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": "/x"}}))
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 2, "method": "session/prompt",
+                "params": {"sessionId": lazy_id, "prompt": [{"type": "text", "text": "hi"}]},
+            }))
         self.assertEqual(writer.by_id(2)[0]["error"]["code"], -32002)
         self.assertIsNotNone(srv._gw)
 

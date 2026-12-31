@@ -18,6 +18,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+import uuid
 
 from curl_cffi import CurlError
 
@@ -157,9 +158,10 @@ class _InFlightTurn:
 
 
 class _SessionState:
-    def __init__(self, acp_id, gw_sid):
+    def __init__(self, acp_id, gw_sid, lazy=False):
         self.acp_id = acp_id
         self.gw_sid = gw_sid
+        self.lazy = lazy
         # Maps pending assistant seq -> last observed poll text snapshot.
         self.pending = {}
         self.draft_texts = {}
@@ -573,7 +575,8 @@ class Server:
     wait = WAIT
 
     def __init__(self, send, clock=time.monotonic, connect=None, cfg=None, settle=None,
-                 cwd_file=None, stream_connect=None, stream_debounce=STREAM_DEBOUNCE, max_wait=MAX_WAIT):
+                 cwd_file=None, stream_connect=None, stream_debounce=STREAM_DEBOUNCE, max_wait=MAX_WAIT,
+                 alias_file=None):
         self.send = send
         self.clock = clock
         self.connect_fn = connect or cli.connect
@@ -584,6 +587,10 @@ class Server:
         self.max_wait = max_wait
         self._stream = _ChatStream(self.config, stream_connect) if stream_connect is not None else None
         self._stream_switch_at = None
+        self._alias_file = alias_file
+        self._aliases = {}
+        self._aliases_rev = {}
+        self._load_aliases()
         self._gw = None
         self._auth_err_seq = 0
         self._idle_drop_at = None
@@ -690,17 +697,70 @@ class Server:
         if self._stream is not None:
             self._stream.set_wake(fn)
 
+    def _load_aliases(self):
+        if not self._alias_file:
+            return
+        try:
+            with open(self._alias_file, encoding="utf-8") as fh:
+                raw = json.load(fh)
+        except (OSError, ValueError):
+            return
+        if not isinstance(raw, dict):
+            return
+        for k, v in raw.items():
+            if isinstance(k, str) and k and k != MAIN_SESSION_ID and isinstance(v, str) and v:
+                self._aliases[k] = v
+                self._aliases_rev[v] = k
+
+    def _save_aliases(self):
+        if not self._alias_file:
+            return
+        try:
+            cli._write_atomic(self._alias_file, json.dumps(self._aliases, indent=2).encode("utf-8"))
+        except OSError as exc:
+            print(f"alias save error: {exc}", file=sys.stderr)
+
+    def _record_alias(self, acp_id, gw_sid):
+        if not acp_id or acp_id == MAIN_SESSION_ID or not gw_sid or acp_id == gw_sid:
+            return
+        prev = self._aliases.get(acp_id)
+        if prev == gw_sid:
+            return
+        if prev is not None:
+            self._aliases_rev.pop(prev, None)
+        self._aliases[acp_id] = gw_sid
+        self._aliases_rev[gw_sid] = acp_id
+        self._save_aliases()
+
+    def _drop_alias(self, acp_id):
+        prev = self._aliases.pop(acp_id, None)
+        if prev is None:
+            return
+        if self._aliases_rev.get(prev) == acp_id:
+            self._aliases_rev.pop(prev, None)
+        self._save_aliases()
+
+    def _resolve_gw_sid(self, acp_id):
+        if acp_id == MAIN_SESSION_ID:
+            return None
+        return self._aliases.get(acp_id, acp_id)
+
     def _desired_stream_session(self):
         if not self.sessions:
             return None
-        if self._last_session_id in self.sessions and self.sessions[self._last_session_id].turn is not None:
+        if (self._last_session_id in self.sessions
+                and not self.sessions[self._last_session_id].lazy
+                and self.sessions[self._last_session_id].turn is not None):
             return self._last_session_id
         for acp_id, st in self.sessions.items():
-            if st.turn is not None:
+            if not st.lazy and st.turn is not None:
                 return acp_id
-        if self._last_session_id in self.sessions:
+        if self._last_session_id in self.sessions and not self.sessions[self._last_session_id].lazy:
             return self._last_session_id
-        return next(iter(self.sessions))
+        for acp_id, st in self.sessions.items():
+            if not st.lazy:
+                return acp_id
+        return None
 
     def _request_stream_sync(self, immediate=False):
         if self._stream is None:
@@ -1047,7 +1107,7 @@ class Server:
     def _ensure_session(self, acp_id):
         st = self.sessions.get(acp_id)
         if st is None:
-            st = _SessionState(acp_id, _gw_sid(acp_id))
+            st = _SessionState(acp_id, self._resolve_gw_sid(acp_id))
             self.sessions[acp_id] = st
         self._last_session_id = acp_id
         self._sync_idle_drop()
@@ -1095,11 +1155,25 @@ class Server:
             d = self._call_retry(lambda gw: gw.call_json("sessions.list"))
         finally:
             self._sync_idle_drop()
-        rows = [bridge.to_session(s) for s in d.get("sessions", []) if not s.get("archived")]
+        raw_by_id = {}
+        rows = []
+        for s in d.get("sessions", []):
+            if s.get("archived"):
+                continue
+            r = bridge.to_session(s)
+            rows.append(r)
+            if r["session_id"] is not None:
+                raw_by_id[r["session_id"]] = s
         out = []
         for r in bridge.sort_sessions(rows):
-            acp_id = MAIN_SESSION_ID if r["session_id"] is None else r["session_id"]
-            title = "main chat" if r["session_id"] is None else r["title"]
+            if r["session_id"] is None:
+                acp_id = MAIN_SESSION_ID
+                title = "main chat"
+            else:
+                gw_sid = r["session_id"]
+                acp_id = self._aliases_rev.get(gw_sid, gw_sid)
+                raw_title = (raw_by_id.get(gw_sid) or {}).get("title")
+                title = raw_title.strip() if isinstance(raw_title, str) and raw_title.strip() else None
             bound_cwd = self._cwds.get(acp_id)
             if filter_key is not None:
                 if bound_cwd is None or _cwd_key(bound_cwd) != filter_key:
@@ -1107,12 +1181,13 @@ class Server:
                 entry_cwd = bound_cwd
             else:
                 entry_cwd = bound_cwd if bound_cwd is not None else fallback_cwd
-            self.titles[acp_id] = title
             entry = {
                 "sessionId": acp_id,
                 "cwd": entry_cwd,
-                "title": title,
             }
+            if title is not None:
+                self.titles[acp_id] = title
+                entry["title"] = title
             updated = _iso_ms(r.get("updated_at_ms"))
             if updated is not None:
                 entry["updatedAt"] = updated
@@ -1120,19 +1195,17 @@ class Server:
         return {"sessions": out}
 
     def h_session_new(self, params, rpc_id):
+        # Allocate a local placeholder ID; defer session.start until the first
+        # session/prompt so clients that probe session/new for the model catalog
+        # never leave empty side chats on the Muse VM.
         cwd = _opt_abs_cwd(params)
-        d = cli.start_session(self.gw(), None)
-        sid = d.get("session_id") or d.get("id") if isinstance(d, dict) else None
-        if not isinstance(sid, str) or not sid:
-            raise GatewayError(-1, "session.start returned no session id")
-        self._ensure_session(sid)
+        sid = f"acp-{uuid.uuid4().hex}"
+        self.sessions[sid] = _SessionState(sid, None, lazy=True)
         if cwd is not None:
             self._cwds[sid] = cwd
             self._save_cwds()
         self._last_session_id = sid
-        if isinstance(d.get("title"), str) and d.get("title"):
-            self.titles[sid] = d["title"]
-        self._request_stream_sync(immediate=False)
+        self._sync_idle_drop()
         return {"sessionId": sid, "configOptions": STATIC_MODEL_OPTION}
 
     def _update(self, acp_id, update):
@@ -1300,6 +1373,7 @@ class Server:
                 st.turn.extend_deadline(now + self.settle)
 
     def _forget_session(self, acp_id, stop_reason=None, exc=None):
+        self._drop_alias(acp_id)
         self._finish_turn(self.sessions.pop(acp_id, None), stop_reason=stop_reason, exc=exc)
         self.titles.pop(acp_id, None)
         self._drop_cwd(acp_id)
@@ -1329,9 +1403,17 @@ class Server:
 
     def h_session_load(self, params, rpc_id):
         acp_id = _req_str(params, "sessionId")
-        gw_sid = _gw_sid(acp_id)
-        events = self._full_history(gw_sid)
         old = self.sessions.get(acp_id)
+        if old is not None and old.lazy:
+            self._last_session_id = acp_id
+            return {"configOptions": STATIC_MODEL_OPTION}
+        gw_sid = self._resolve_gw_sid(acp_id)
+        try:
+            events = self._full_history(gw_sid)
+        except GatewayError as e:
+            if gw_sid and chat.is_not_found(e) and acp_id in self._aliases:
+                self._drop_alias(acp_id)
+            raise
         st = _SessionState(acp_id, gw_sid)
         st.prime(events)
         if old is not None:
@@ -1386,7 +1468,12 @@ class Server:
         acp_id = _req_str(params, "sessionId")
         if acp_id == MAIN_SESSION_ID:
             raise BadParams("cannot delete the main chat")
-        cli.session_op(self.gw(), "delete", acp_id)
+        existing = self.sessions.get(acp_id)
+        if existing is not None and existing.lazy:
+            self._forget_session(acp_id, stop_reason="cancelled")
+            return {}
+        gw_sid = self._resolve_gw_sid(acp_id)
+        cli.session_op(self.gw(), "delete", gw_sid)
         self._forget_session(acp_id, stop_reason="cancelled")
         return {}
 
@@ -1422,8 +1509,23 @@ class Server:
         if not text.strip():
             raise BadParams("prompt must contain text or a readable resource_link")
         existing = self.sessions.get(acp_id)
-        gw_sid = _gw_sid(acp_id)
-        known_max = existing.max_seq() if existing is not None else 0
+        if existing is not None and existing.lazy:
+            d = cli.start_session(self.gw(), None)
+            real_sid = d.get("session_id") or d.get("id") if isinstance(d, dict) else None
+            if not isinstance(real_sid, str) or not real_sid:
+                raise GatewayError(-1, "session.start returned no session id")
+            existing.lazy = False
+            existing.gw_sid = real_sid
+            self._record_alias(acp_id, real_sid)
+            if isinstance(d.get("title"), str) and d.get("title"):
+                self.titles[acp_id] = d["title"]
+            if self._tap is not None:
+                self._tap.watch_session(real_sid)
+            gw_sid = real_sid
+            known_max = 0
+        else:
+            gw_sid = self._resolve_gw_sid(acp_id)
+            known_max = existing.max_seq() if existing is not None else 0
         baseline = self._baseline(gw_sid, known_max)
         body = self._chat_stream_body(gw_sid, text)
         self.gw()._open("chat.stream", body=body)
@@ -1450,6 +1552,8 @@ class Server:
             return None
         st = self.sessions.get(acp_id)
         self._clear_session_requests(acp_id)
+        if st is None or st.lazy:
+            return None
         if not self._finish_turn(st, stop_reason="cancelled"):
             return None
         if self._gw is not None:
@@ -1601,6 +1705,8 @@ class Server:
         )
 
     def _poll_session(self, st):
+        if st.lazy:
+            return
         try:
             events = self._fetch_poll_events(st)
         except AuthError as e:
@@ -1827,6 +1933,8 @@ class Server:
             if self.sessions:
                 times.append(self._next_approvals)
             for st in self.sessions.values():
+                if st.lazy:
+                    continue
                 times.append(st.next_poll)
         for st in self.sessions.values():
             if st.turn is not None:
@@ -1878,7 +1986,7 @@ class Server:
             for st in list(self.sessions.values()):
                 if self._gw is None:
                     break
-                if st.acp_id not in self.sessions:
+                if st.acp_id not in self.sessions or st.lazy:
                     continue
                 if now >= st.next_poll:
                     self._poll_session(st)
@@ -1958,6 +2066,7 @@ def make_server(send, demo=False, clock=time.monotonic, settle=None):
         settle=settle,
         cwd_file=os.path.join(cli.CONFIG_DIR, "acp-cwds.json"),
         stream_connect=cli.connect,
+        alias_file=os.path.join(cli.CONFIG_DIR, "acp-sessions.json"),
     )
 
 

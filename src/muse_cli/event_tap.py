@@ -14,12 +14,12 @@ import sys
 import threading
 import time
 
-from . import cli
+from . import acp, cli
 from .gateway import AuthError, error_text
 
 MAX_LOG_BYTES = 10 * 1024 * 1024
 BACKOFF_MAX = 60
-ACTIVITY_CAPABILITIES = ["ACTIVITY_FEED_GOALS", "ACTIVITY_FEED_GOAL_ACTIONS_LAZY"]
+ACTIVITY_CAPABILITIES = list(acp.ACTIVITY_CAPABILITIES)
 _OFF = ("0", "false", "no", "off")
 _ON = ("1", "true", "yes", "on")
 _UNSET = object()

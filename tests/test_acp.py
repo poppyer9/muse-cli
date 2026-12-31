@@ -3609,6 +3609,7 @@ class LiveStreamTest(unittest.TestCase):
             settle=settle,
             stream_debounce=debounce,
             max_wait=max_wait,
+            activity_connect=activity_connect,
         )
         srv.handle_line(json.dumps({
             "jsonrpc": "2.0", "id": 0, "method": "initialize",
@@ -5180,6 +5181,328 @@ class LiveStreamTest(unittest.TestCase):
         finally:
             srv.close()
 
+
+    def test_activity_stream_emits_tool_call_and_update_correlated_by_agent_id(self):
+        chats = []
+        activities = []
+        srv, gw, clock, writer = self._make(
+            lambda cfg: (chats.append(FakeStreamGW()) or chats[-1]),
+            activity_connect=lambda cfg: (activities.append(FakeStreamGW()) or activities[-1]),
+        )
+        try:
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+                "params": {"sessionId": "side-1", "prompt": [{"type": "text", "text": "search"}]},
+            }))
+            self.assertTrue(self._wait_until(lambda: len(chats) == 1 and chats[0].started.is_set()))
+            self.assertTrue(self._wait_until(lambda: len(activities) == 1 and activities[0].started.is_set()))
+            self.assertEqual(
+                activities[0].calls[0],
+                ("activity.subscribe", {"capabilities": ["ACTIVITY_FEED_GOALS", "ACTIVITY_FEED_GOAL_ACTIONS_LAZY"]}),
+            )
+
+            # Handshake res frame maps agent_id -> side-1.
+            chats[0].push({
+                "id": "http-subscribe-1",
+                "type": "res",
+                "status": "ok",
+                "payload": {
+                    "agent_id": "agent-side-1",
+                    "session_id": "side-1",
+                    "is_thread": True,
+                    "subscribed": True,
+                },
+            })
+            self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 1))
+            srv.tick()
+
+            activities[0].push({
+                "event": "activity.updated",
+                "payload": {
+                    "type": "goal",
+                    "status": "pending",
+                    "details": {
+                        "activity_thread_agent_id": "agent-side-1",
+                        "goal_actions": [{
+                            "id": "ga-1",
+                            "kind": "tool_call",
+                            "agent_depth": 0,
+                            "status": "RUNNING",
+                            "icon": "task_running",
+                            "title": "Running: \u2068Searching the web for \"\u2068bilibili\u2069\"\u2069",
+                            "subtitle": "In progress",
+                        }],
+                    },
+                },
+            })
+            self.assertTrue(self._wait_until(lambda: srv._activity.q.qsize() >= 1))
+            srv.tick()
+
+            # Duplicate RUNNING frame is ignored.
+            activities[0].push({
+                "event": "activity.updated",
+                "payload": {
+                    "type": "goal",
+                    "status": "pending",
+                    "details": {
+                        "activity_thread_agent_id": "agent-side-1",
+                        "goal_actions": [{
+                            "id": "ga-1",
+                            "kind": "tool_call",
+                            "agent_depth": 0,
+                            "status": "RUNNING",
+                            "icon": "task_running",
+                            "title": "Running: \u2068Searching the web for \"\u2068bilibili\u2069\"\u2069",
+                            "subtitle": "In progress",
+                        }],
+                    },
+                },
+            })
+            # Completion frame updates the same toolCallId with subtitle content.
+            activities[0].push({
+                "event": "activity.updated",
+                "payload": {
+                    "type": "goal",
+                    "status": "pending",
+                    "details": {
+                        "activity_thread_agent_id": "agent-side-1",
+                        "goal_actions": [{
+                            "id": "ga-1",
+                            "kind": "tool_call",
+                            "agent_depth": 0,
+                            "status": "SUCCESS",
+                            "icon": "web_search",
+                            "title": "Found 10 web results for Bilibili",
+                            "subtitle": "10 results for lineup and times",
+                        }],
+                    },
+                },
+            })
+            self.assertTrue(self._wait_until(lambda: srv._activity.q.qsize() >= 2))
+            srv.tick()
+
+            tool_updates = [
+                u["update"]
+                for u in writer.updates("side-1")
+                if u["update"]["sessionUpdate"] in ("tool_call", "tool_call_update")
+            ]
+            self.assertEqual(len(tool_updates), 2)
+            self.assertEqual(tool_updates[0], {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "ga-1",
+                "title": 'Searching the web for "bilibili"',
+                "kind": "search",
+                "status": "in_progress",
+            })
+            self.assertEqual(tool_updates[1], {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "ga-1",
+                "title": "Found 10 web results for Bilibili",
+                "status": "completed",
+                "content": [{"type": "content", "content": {"type": "text", "text": "10 results for lineup and times"}}],
+            })
+        finally:
+            srv.close()
+        self.assertTrue(activities[0].closed.is_set())
+
+    def test_activity_stream_isolation_subagent_kind_idle_finalization_and_auth_error(self):
+        chats = []
+        activities = []
+        srv, gw, clock, writer = self._make(
+            lambda cfg: (chats.append(FakeStreamGW()) or chats[-1]),
+            activity_connect=lambda cfg: (activities.append(FakeStreamGW()) or activities[-1]),
+            max_wait=450.0,
+        )
+        try:
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+                "params": {"sessionId": "main", "prompt": [{"type": "text", "text": "go"}]},
+            }))
+            self.assertTrue(self._wait_until(lambda: len(chats) == 1 and chats[0].started.is_set()))
+            self.assertTrue(self._wait_until(lambda: len(activities) == 1 and activities[0].started.is_set()))
+
+            # Main chat handshake maps agent-main -> "main" even though session_id is a VM UUID.
+            chats[0].push({
+                "type": "res",
+                "payload": {"agent_id": "agent-main", "session_id": "vm-main-uuid", "is_thread": False},
+            })
+            self.assertTrue(self._wait_until(lambda: srv._stream.q.qsize() >= 1))
+            srv.tick()
+
+            # Unknown agent_id is ignored (no cross-session leakage).
+            activities[0].push({
+                "event": "activity.updated",
+                "payload": {
+                    "type": "goal",
+                    "details": {
+                        "activity_thread_agent_id": "agent-other",
+                        "goal_actions": [{"id": "ga-other", "status": "RUNNING", "title": "Secret"}],
+                    },
+                },
+            })
+            # Subagent search keeps kind="search" and gets [subagent] prefix; also extends inactivity timeout.
+            clock.advance(250.0)
+            activities[0].push({
+                "event": "activity.updated",
+                "payload": {
+                    "type": "goal",
+                    "details": {
+                        "activity_thread_agent_id": "agent-main",
+                        "goal_actions": [
+                            {
+                                "id": "ga-sub",
+                                "agent_depth": 1,
+                                "status": "RUNNING",
+                                "icon": "task_running",
+                                "title": "Running: Searching docs",
+                                "subtitle": "In progress",
+                            },
+                            {
+                                "id": "ga-page",
+                                "agent_depth": 0,
+                                "status": "RUNNING",
+                                "icon": "task_running",
+                                "title": "Running: Opening page 42",
+                                "subtitle": "In progress",
+                            },
+                        ],
+                    },
+                },
+            })
+            self.assertTrue(self._wait_until(lambda: srv._activity.q.qsize() >= 2))
+            srv.tick()
+
+            # Inactivity extended past original 300s wait (up to 450s hard cap).
+            clock.advance(100.0)
+            srv.tick()
+            self.assertEqual(writer.by_id(1), [])
+
+            # Reload during active turn preserves emitted_tools so updates don't regress to tool_call.
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 2, "method": "session/load",
+                "params": {"sessionId": "main", "cwd": "/repo"},
+            }))
+            # Turn finishes before the final FAILED/SUCCESS updates arrive.
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 3, "method": "session/cancel",
+                "params": {"sessionId": "main"},
+            }))
+            # New action while idle is ignored; updates for emitted cards still finalize.
+            activities[0].push({
+                "event": "activity.updated",
+                "payload": {
+                    "type": "goal",
+                    "details": {
+                        "activity_thread_agent_id": "agent-main",
+                        "goal_actions": [
+                            {"id": "ga-idle", "status": "RUNNING", "title": "Should be ignored"},
+                            {
+                                "id": "ga-sub",
+                                "agent_depth": 1,
+                                "status": "FAILED",
+                                "icon": "web_search",
+                                "title": "Search timed out",
+                                "subtitle": "timeout after 10s",
+                            },
+                            {
+                                "id": "ga-page",
+                                "agent_depth": 0,
+                                "status": "SUCCESS",
+                                "icon": "file_updated",
+                                "title": "Updated MEMORY.md",
+                                "subtitle": "1 file changed",
+                            },
+                        ],
+                    },
+                },
+            })
+            self.assertTrue(self._wait_until(lambda: srv._activity.q.qsize() >= 1))
+            srv.tick()
+
+            updates = [
+                u["update"]
+                for u in writer.updates("main")
+                if u["update"]["sessionUpdate"] in ("tool_call", "tool_call_update")
+            ]
+            self.assertEqual([u["toolCallId"] for u in updates], ["ga-sub", "ga-page", "ga-sub", "ga-page"])
+            self.assertEqual(updates[0]["title"], "[subagent] Searching docs")
+            self.assertEqual(updates[0]["kind"], "search")
+            self.assertEqual(updates[1]["kind"], "fetch")
+            self.assertEqual(updates[2], {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "ga-sub",
+                "status": "failed",
+                "title": "[subagent] Search timed out",
+                "content": [{"type": "content", "content": {"type": "text", "text": "timeout after 10s"}}],
+            })
+            self.assertEqual(updates[3], {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "ga-page",
+                "status": "completed",
+                "title": "Updated MEMORY.md",
+                "kind": "edit",
+                "content": [{"type": "content", "content": {"type": "text", "text": "1 file changed"}}],
+            })
+        finally:
+            srv.close()
+
+    def test_activity_auth_error_stops_streams_and_delete_prunes_agent_map(self):
+        chats = []
+
+        def activity_auth_fail(cfg):
+            raise AuthError("expired")
+
+        srv, gw, clock, writer = self._make(
+            lambda cfg: (chats.append(FakeStreamGW()) or chats[-1]),
+            activity_connect=activity_auth_fail,
+        )
+        try:
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+                "params": {"sessionId": "side-1", "prompt": [{"type": "text", "text": "hi"}]},
+            }))
+            self.assertTrue(self._wait_until(lambda: srv._activity.q.qsize() >= 1))
+            srv.tick()
+            self.assertEqual(writer.by_id(1)[0]["error"]["code"], acp.AUTH_ERROR)
+            self.assertTrue(srv._activity._auth_failed)
+            self.assertTrue(srv._stream._auth_failed)
+        finally:
+            srv.close()
+
+        # session/delete prunes _agent_sessions entries for the deleted session.
+        chats2 = []
+        acts2 = []
+        srv2, gw2, clock2, writer2 = self._make(
+            lambda cfg: (chats2.append(FakeStreamGW()) or chats2[-1]),
+            activity_connect=lambda cfg: (acts2.append(FakeStreamGW()) or acts2[-1]),
+        )
+        try:
+            srv2.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "session/load",
+                "params": {"sessionId": "side-del", "cwd": "/repo"},
+            }))
+            self.assertTrue(self._wait_until(lambda: len(chats2) == 1 and chats2[0].started.is_set()))
+            chats2[0].push({"type": "res", "payload": {"agent_id": "agent-del", "session_id": "side-del", "is_thread": True}})
+            self.assertTrue(self._wait_until(lambda: srv2._stream.q.qsize() >= 1))
+            srv2.tick()
+            self.assertEqual(srv2._agent_sessions.get("agent-del"), "side-del")
+            srv2.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 2, "method": "session/delete",
+                "params": {"sessionId": "side-del"},
+            }))
+            self.assertNotIn("agent-del", srv2._agent_sessions)
+        finally:
+            srv2.close()
+
+        # make_server wires _activity only for real mode, never demo mode.
+        demo_srv = acp.make_server(lambda msg: None, demo=True)
+        real_srv = acp.make_server(lambda msg: None, demo=False)
+        try:
+            self.assertIsNone(demo_srv._activity)
+            self.assertIsNotNone(real_srv._activity)
+        finally:
+            demo_srv.close()
+            real_srv.close()
 
 if __name__ == "__main__":
     unittest.main()

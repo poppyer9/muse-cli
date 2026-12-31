@@ -106,15 +106,26 @@ chat / feed / goals / ideas / sessions / ...
     - `chat.stream_events`: returns one historical snapshot (e.g.
       `message.user` + `delta.presentation`) and closes immediately — not a
       live stream.
-    - `activity.subscribe`: emits post-hoc `activity.updated` summaries (e.g.
-      `file_updated`) after `delta.message_done`, not mid-task progress.
+    - `activity.subscribe`: without capabilities, emits only post-hoc
+      `activity.updated` summaries (e.g. `file_updated`) after
+      `delta.message_done`. With
+      `{"capabilities": ["ACTIVITY_FEED_GOALS", "ACTIVITY_FEED_GOAL_ACTIONS_LAZY"]}`,
+      it streams live `type: "goal"` updates containing incremental
+      `details.goal_actions[]` upserts (`id`, `kind: "tool_call"`,
+      `agent_depth`, `status: "RUNNING" | "SUCCESS" | ...`, `icon`, `title`,
+      `subtitle` — names wrapped in Unicode isolates U+2068/U+2069).
+      `details.activity_thread_agent_id` matches the `agent_id` returned by
+      `chat.subscribe`'s handshake `res` frame, allowing exact per-session
+      correlation. `muse-cli acp` emits these as ACP `tool_call` /
+      `tool_call_update` notifications.
     - `computer.subscribe`: emits an initial `computer.updated` snapshot and
       stays silent during ordinary shell/file turns.
   - `send` still polls `chat.history` instead of opening a subscription.
-    `muse-cli acp` runs an isolated `chat.subscribe` WebSocket for live status,
-    token deltas, and instant approvals while keeping `chat.history` polling as
-    authoritative reconciliation/fallback. The `chat.stream` response stream
-    itself carries only the send echo, then ends.
+    `muse-cli acp` runs isolated `chat.subscribe` and `activity.subscribe`
+    WebSockets for live status, tool calls, token deltas, and instant approvals
+    while keeping `chat.history` polling as authoritative
+    reconciliation/fallback. The `chat.stream` response stream itself carries
+    only the send echo, then ends.
 - `/api/session` can return 200 `{"status":"unavailable",
   "vm_resolution_issue":{"kind":"retryable"}}` while the VM restarts. The
   client raises a clean error (not KeyError); retry, or wake a known VM id

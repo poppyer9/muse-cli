@@ -2,9 +2,10 @@
 
 Exposes the user's personal muse.ai agent to ACP clients (such as
 Zed, JetBrains, or other ACP hosts). Uses one unary Gateway consumer on
-the main event loop plus an isolated background chat.subscribe Gateway for
-live status, token deltas, and approvals; session/prompt never blocks so
-session/cancel, multi-session polling, and out-of-turn updates run concurrently.
+the main event loop plus isolated background chat.subscribe and
+activity.subscribe Gateways for live status, tool calls, token deltas, and
+approvals; session/prompt never blocks so session/cancel, multi-session
+polling, and out-of-turn updates run concurrently.
 """
 import codecs
 import contextlib
@@ -62,8 +63,24 @@ MAX_INLINE_BYTES = 65536
 MAX_DIR_ENTRIES = 100
 MAX_POLL_FAILURES = 3
 MAX_PENDING = 64
+MAX_TOOLS = 256
 EMPTY_IDLE_TTL = 15.0
 BACKOFF_MAX = bridge.BACKOFF_MAX
+ACTIVITY_CAPABILITIES = ("ACTIVITY_FEED_GOALS", "ACTIVITY_FEED_GOAL_ACTIONS_LAZY")
+_ACTIVITY_TARGET = "__activity__"
+_TOOL_STATUS_MAP = {
+    "RUNNING": "in_progress",
+    "IN_PROGRESS": "in_progress",
+    "PENDING": "pending",
+    "QUEUED": "pending",
+    "SUCCESS": "completed",
+    "COMPLETED": "completed",
+    "DONE": "completed",
+    "FAILED": "failed",
+    "ERROR": "failed",
+    "CANCELLED": "failed",
+    "CANCELED": "failed",
+}
 _TRANSIENT_NET = (CurlError, OSError)
 _RETRYABLE_GATEWAY_STATUS = (502, 503, 504)
 _LOAD_RETRY_DELAYS = (1.0, 2.0, 3.0)
@@ -286,6 +303,7 @@ class _SessionState:
         self.poll_failures = 0
         self.last_activity = None
         self.last_subagent_count = 0
+        self.emitted_tools = {}
         self.turn = None
         self.next_poll = 0.0
 
@@ -471,6 +489,43 @@ def _extract_delta_done_text(payload, match_id):
     return ""
 
 
+def _tool_kind(icon, title):
+    if icon == "web_search":
+        return "search"
+    if icon == "file_updated":
+        return "edit"
+    low = title.lower()
+    if low.startswith(("searching ", "found ")):
+        return "search"
+    if low.startswith(("opening page ", "opened ")):
+        return "fetch"
+    return "other"
+
+
+def _normalize_goal_action(action):
+    if not isinstance(action, dict):
+        return None
+    call_id = action.get("id")
+    if not isinstance(call_id, str) or not call_id:
+        return None
+    title = bridge._plain(action.get("title"))
+    if not title:
+        return None
+    title = bridge._plain(title.removeprefix("Running:"))
+    if not title:
+        return None
+    icon = str(action.get("icon") or "").strip().lower()
+    kind = _tool_kind(icon, title)
+    if _pos_int(action.get("agent_depth")):
+        title = f"[subagent] {title}"
+    raw_status = str(action.get("status") or "").strip().upper()
+    status = _TOOL_STATUS_MAP.get(raw_status, "in_progress")
+    subtitle = bridge._plain(action.get("subtitle"))
+    if subtitle.lower() == "in progress":
+        subtitle = ""
+    return call_id, status, title, kind, subtitle
+
+
 def _approval_message(row, include_details=False):
     parts = [row["title"]]
     summary = row.get("summary")
@@ -488,13 +543,15 @@ def _approval_message(row, include_details=False):
 
 
 class _StreamWorker:
-    def __init__(self, acp_id, gw_sid, gen, cfg_fn, connect_fn, emit_fn):
+    def __init__(self, acp_id, gw_sid, gen, cfg_fn, connect_fn, emit_fn, method="chat.subscribe", body=None):
         self.acp_id = acp_id
         self.gw_sid = gw_sid
         self.gen = gen
         self.cfg_fn = cfg_fn
         self.connect_fn = connect_fn
         self.emit_fn = emit_fn
+        self.method = method
+        self.body = body
         self.stop_ev = threading.Event()
         self._gw_lock = threading.Lock()
         self._gw = None
@@ -511,9 +568,12 @@ class _StreamWorker:
 
     def _run(self):
         backoff = 0
-        body = {"capabilities": ["chat_cancel", "delta_stream"]}
-        if self.gw_sid:
-            body["session_id"] = self.gw_sid
+        if self.body is None:
+            body = {"capabilities": ["chat_cancel", "delta_stream"]}
+            if self.gw_sid:
+                body["session_id"] = self.gw_sid
+        else:
+            body = dict(self.body)
         while not self.stop_ev.is_set():
             gw = None
             try:
@@ -538,7 +598,7 @@ class _StreamWorker:
                         self.emit_fn(("event", self.acp_id, self.gen, data))
 
                 gw.subscribe_raw(
-                    "chat.subscribe",
+                    self.method,
                     body=body,
                     max_records=100000,
                     idle_timeout=600,
@@ -566,11 +626,13 @@ class _StreamWorker:
 
 
 class _ChatStream:
-    """Dedicated background chat.subscribe consumer pushing into a Queue."""
+    """Dedicated background subscription consumer pushing into a Queue."""
 
-    def __init__(self, cfg_fn, connect_fn):
+    def __init__(self, cfg_fn, connect_fn, method="chat.subscribe", body=None):
         self.cfg_fn = cfg_fn
         self.connect_fn = connect_fn
+        self.method = method
+        self.body = body
         self.q = queue.Queue()
         self._lock = threading.Lock()
         self._worker = None
@@ -637,7 +699,16 @@ class _ChatStream:
         with self._lock:
             if self._closed or self._auth_failed or gen != self._gen:
                 return
-            worker = _StreamWorker(acp_id, gw_sid, gen, self.cfg_fn, self.connect_fn, self._enqueue)
+            worker = _StreamWorker(
+                acp_id,
+                gw_sid,
+                gen,
+                self.cfg_fn,
+                self.connect_fn,
+                self._enqueue,
+                method=self.method,
+                body=self.body,
+            )
             self._worker = worker
             worker.start()
 
@@ -687,8 +758,8 @@ class Server:
     wait = WAIT
 
     def __init__(self, send, clock=time.monotonic, connect=None, cfg=None, settle=None,
-                 cwd_file=None, stream_connect=None, stream_debounce=STREAM_DEBOUNCE, max_wait=MAX_WAIT, tap=None,
-                 alias_file=None):
+                 cwd_file=None, stream_connect=None, activity_connect=None, stream_debounce=STREAM_DEBOUNCE,
+                 max_wait=MAX_WAIT, tap=None, alias_file=None):
         self.send = send
         self.clock = clock
         self.connect_fn = connect or cli.connect
@@ -698,6 +769,17 @@ class Server:
         self.stream_debounce = stream_debounce
         self.max_wait = max_wait
         self._stream = _ChatStream(self.config, stream_connect) if stream_connect is not None else None
+        self._activity = (
+            _ChatStream(
+                self.config,
+                activity_connect,
+                method="activity.subscribe",
+                body={"capabilities": list(ACTIVITY_CAPABILITIES)},
+            )
+            if activity_connect is not None
+            else None
+        )
+        self._agent_sessions = {}
         self._stream_switch_at = None
         self._tap = tap
         self._alias_file = alias_file
@@ -752,8 +834,10 @@ class Server:
             self._sync_idle_drop()
             if self._stream is not None:
                 self._stream.reset_auth()
-                if self.sessions:
-                    self._request_stream_sync(immediate=True)
+            if self._activity is not None:
+                self._activity.reset_auth()
+            if self.sessions and (self._stream is not None or self._activity is not None):
+                self._request_stream_sync(immediate=True)
             if self._tap is not None:
                 self._tap.start()
         return self._gw
@@ -784,6 +868,8 @@ class Server:
         self._stream_switch_at = None
         if self._stream is not None:
             self._stream.stop()
+        if self._activity is not None:
+            self._activity.stop()
 
     def drop_gw(self):
         self._idle_drop_at = None
@@ -808,6 +894,8 @@ class Server:
         self._loads.clear()
         if self._stream is not None:
             self._stream.close()
+        if self._activity is not None:
+            self._activity.close()
         if self._tap is not None:
             self._tap.close()
         self.drop_gw()
@@ -815,6 +903,8 @@ class Server:
     def _set_wake(self, fn):
         if self._stream is not None:
             self._stream.set_wake(fn)
+        if self._activity is not None:
+            self._activity.set_wake(fn)
 
     def _set_aliases_from_map(self, raw):
         aliases = {}
@@ -904,10 +994,15 @@ class Server:
         return None
 
     def _request_stream_sync(self, immediate=False):
-        if self._stream is None:
+        if self._stream is None and self._activity is None:
             return
         target = self._desired_stream_session()
         if target is None:
+            self._stream_switch_at = None
+            return
+        if self._activity is not None:
+            self._activity.watch(_ACTIVITY_TARGET, None)
+        if self._stream is None:
             self._stream_switch_at = None
             return
         if immediate or not self._stream.has_target():
@@ -915,6 +1010,15 @@ class Server:
             self._stream.watch(target, self._resolve_gw_sid(target))
         else:
             self._stream_switch_at = self.clock() + self.stream_debounce
+
+    def _record_agent_session(self, st, agent_id):
+        if st is not None and isinstance(agent_id, str) and agent_id:
+            self._agent_sessions[agent_id] = st.acp_id
+
+    def _prune_agent_sessions(self, acp_id):
+        for aid, mapped in list(self._agent_sessions.items()):
+            if mapped == acp_id:
+                self._agent_sessions.pop(aid, None)
 
     def _stream_active_for(self, acp_id):
         return self._stream is not None and self._stream.is_watching(acp_id)
@@ -949,12 +1053,18 @@ class Server:
         payload = data.get("payload")
         if not isinstance(payload, dict):
             return
+        if data.get("type") == "res":
+            st = self._resolve_stream_session(acp_id, payload)
+            self._record_agent_session(st, payload.get("agent_id"))
+            return
         if ev_type == "approvals.snapshot":
             self._next_approvals = self.clock() + self._approval_interval()
             self._update_approvals(bridge.normalize_approvals(
                 payload, int(time.time() * 1000), loaded_threads=self.sessions))
             return
         st = self._resolve_stream_session(acp_id, payload)
+        if st is not None:
+            self._record_agent_session(st, payload.get("root_agent_id") or payload.get("agent_id"))
         if ev_type == "service.notice":
             if st is None or st.turn is None:
                 st = next((s for s in self.sessions.values() if s.turn is not None), None)
@@ -1091,22 +1201,98 @@ class Server:
             return
         st.turn.extend_deadline(self.clock() + self.wait)
 
-    def _drain_stream(self):
-        if self._stream is None:
+    def _handle_activity_event(self, data):
+        if data.get("event") != "activity.updated":
             return
-        for kind, acp_id, gen, payload in self._stream.drain():
-            if not self._stream.is_current(gen):
+        payload = data.get("payload")
+        if not isinstance(payload, dict) or payload.get("type") != "goal":
+            return
+        details = payload.get("details")
+        if not isinstance(details, dict):
+            return
+        agent_id = details.get("activity_thread_agent_id")
+        if not isinstance(agent_id, str) or not agent_id:
+            return
+        acp_id = self._agent_sessions.get(agent_id)
+        st = self.sessions.get(acp_id) if acp_id else None
+        if st is None:
+            return
+        actions = details.get("goal_actions")
+        if not isinstance(actions, list):
+            return
+        for action in actions:
+            parsed = _normalize_goal_action(action)
+            if parsed is None:
                 continue
-            if kind == "connected":
-                self._stream.connected = True
-            elif kind == "error":
-                self._stream.connected = False
-            elif kind == "auth_error":
-                self._stream.mark_auth_failed()
-                self._handle_auth_error(payload, self.sessions.get(acp_id))
-                return
-            elif kind == "event":
-                self._handle_stream_event(acp_id, payload)
+            call_id, status, title, kind, subtitle = parsed
+            prev = st.emitted_tools.get(call_id)
+            if prev is None:
+                # Emit new tool calls only during an active turn; updates for
+                # already-emitted cards may still arrive right after end_turn.
+                if st.turn is None:
+                    continue
+                update = {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": call_id,
+                    "title": title,
+                    "kind": kind,
+                    "status": status,
+                }
+                if subtitle:
+                    update["content"] = [{"type": "content", "content": {"type": "text", "text": subtitle}}]
+            else:
+                prev_status, prev_title, prev_kind, prev_subtitle = prev
+                if (status, title, kind, subtitle) == prev:
+                    continue
+                update = {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": call_id,
+                }
+                if status != prev_status:
+                    update["status"] = status
+                if title != prev_title:
+                    update["title"] = title
+                if kind != prev_kind and kind != "other":
+                    update["kind"] = kind
+                if subtitle and subtitle != prev_subtitle:
+                    update["content"] = [{"type": "content", "content": {"type": "text", "text": subtitle}}]
+                if len(update) == 2:
+                    continue
+            st.emitted_tools[call_id] = (status, title, kind, subtitle)
+            while len(st.emitted_tools) > MAX_TOOLS:
+                st.emitted_tools.pop(next(iter(st.emitted_tools)))
+            self._update(st.acp_id, update)
+            self._extend_inactivity(st)
+
+    def _drain_stream(self):
+        if self._stream is not None:
+            for kind, acp_id, gen, payload in self._stream.drain():
+                if not self._stream.is_current(gen):
+                    continue
+                if kind == "connected":
+                    self._stream.connected = True
+                elif kind == "error":
+                    self._stream.connected = False
+                elif kind == "auth_error":
+                    self._stream.mark_auth_failed()
+                    self._handle_auth_error(payload, self.sessions.get(acp_id))
+                    return
+                elif kind == "event":
+                    self._handle_stream_event(acp_id, payload)
+        if self._activity is not None:
+            for kind, _acp_id, gen, payload in self._activity.drain():
+                if not self._activity.is_current(gen):
+                    continue
+                if kind == "connected":
+                    self._activity.connected = True
+                elif kind == "error":
+                    self._activity.connected = False
+                elif kind == "auth_error":
+                    self._activity.mark_auth_failed()
+                    self._handle_auth_error(payload)
+                    return
+                elif kind == "event":
+                    self._handle_activity_event(payload)
 
     def reply(self, rpc_id, result):
         self.send({"jsonrpc": "2.0", "id": rpc_id, "result": result})
@@ -1551,6 +1737,9 @@ class Server:
         if self._stream is not None:
             self._stream.mark_auth_failed()
             self._stream.stop()
+        if self._activity is not None:
+            self._activity.mark_auth_failed()
+            self._activity.stop()
         st_had_turn = st is not None and st.turn is not None
         idle_st = next((s for s in self.sessions.values() if s.turn is None), None)
         self._fail_all_turns(exc, schedule_reconnect=False)
@@ -1613,6 +1802,7 @@ class Server:
         self._cancel_load(acp_id)
         if not is_lazy:
             self._drop_alias(acp_id)
+            self._prune_agent_sessions(acp_id)
             self._finish_turn(self.sessions.pop(acp_id, None), stop_reason=stop_reason, exc=exc)
             match_sids = {acp_id, gw_sid} if gw_sid else {acp_id}
             for aid, row in list(self._approval_rows.items()):
@@ -1629,7 +1819,7 @@ class Server:
         if self._last_session_id == acp_id:
             self._last_session_id = None
         self._sync_idle_drop()
-        if not is_lazy and self._stream is not None:
+        if not is_lazy and (self._stream is not None or self._activity is not None):
             if not self.sessions:
                 self._stop_stream()
             else:
@@ -1676,6 +1866,7 @@ class Server:
             st.turn = old.turn
             st.last_activity = old.last_activity
             st.last_subagent_count = old.last_subagent_count
+            st.emitted_tools = dict(old.emitted_tools)
             for ev in events:
                 seq = ev.get("seq") or 0
                 if seq > st.turn.baseline and _display_text_ready(ev) and cli.is_reply(ev, st.turn.baseline):
@@ -1984,7 +2175,7 @@ class Server:
             return
         except GatewayError as e:
             if st.gw_sid and chat.is_not_found(e):
-                self._forget_session(st.acp_id, exc=e)
+                self._forget_session(st.acp_id, exc=e, gw_sid=st.gw_sid)
                 return
             self._record_poll_failure(st, e, str(e))
             return
@@ -2355,6 +2546,7 @@ def make_server(send, demo=False, clock=time.monotonic, settle=None):
         settle=settle,
         cwd_file=os.path.join(cli.CONFIG_DIR, "acp-cwds.json"),
         stream_connect=cli.connect,
+        activity_connect=cli.connect,
         alias_file=os.path.join(cli.CONFIG_DIR, "acp-sessions.json"),
     )
 

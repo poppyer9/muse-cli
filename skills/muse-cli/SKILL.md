@@ -222,7 +222,7 @@ muse-cli nodes                                          # paired devices
 muse-cli travelers                                      # saved traveler profiles
 muse-cli avatar                                         # avatar assets (--videos for avatar videos)
 muse-cli export-data -o DIR                             # full data export ZIP (can be hundreds of MB)
-muse-cli mount <dir>                                    # read-only FUSE3 VM mount (`pip install 'muse-cli[mount]'`; --cache-ttl, --allow-other, -f, --demo)
+muse-cli mount <dir>                                    # FUSE3 VM mount, read-only by default (`pip install 'muse-cli[mount]'`; --rw, --cache-ttl, --allow-other, -f, --demo)
 muse-cli umount <dir>                                   # unmount a FUSE3 VM mount
 ```
 
@@ -309,13 +309,15 @@ commands above; use raw only for methods with no wrapper.
 - `export-data` writes the user's entire agent data (workspace, chats) to
   disk. It takes about 20 s for a few hundred MB. Run it only when asked, and
   keep the ZIP private.
-- `mount` projects the personal VM root directory read-only over FUSE3 and
-  requires the optional `mount` extra (`pip install 'muse-cli[mount]'` or
-  `uv pip install 'muse-cli[mount]'`). It daemonizes into the background by
-  default (logging errors to `~/.config/muse-cli/mount.log`), supports
-  `--cache-ttl`, `--allow-other`, `-f`/`--foreground`, and `--demo`, unmounts
-  cleanly with `muse-cli umount <dir>` (or `Ctrl+C` in `-f` mode), and rejects
-  all writes with `EROFS`.
+- `mount` projects the personal VM root directory over FUSE3 (read-only by
+  default; pass `--rw` to enable writes) and requires the optional `mount` extra
+  (`pip install 'muse-cli[mount]'` or `uv pip install 'muse-cli[mount]'`). It
+  daemonizes into the background by default (logging errors to
+  `~/.config/muse-cli/mount.log`), supports `--rw`, `--cache-ttl`,
+  `--allow-other`, `-f`/`--foreground`, and `--demo`, and unmounts cleanly with
+  `muse-cli umount <dir>` (or `Ctrl+C` in `-f` mode). Without `--rw` all writes
+  fail with `EROFS`; with `--rw` remote `read_only` entries still fail with
+  `EACCES` and writes flush in 32 KiB chunks.
 - Running `muse-cli` with no command opens the full-screen app (or the plain
   chat without Bun) and blocks on the terminal. From an agent, always pass an explicit command such as `status` or
   `send`.

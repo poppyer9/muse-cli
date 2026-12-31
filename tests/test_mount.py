@@ -438,10 +438,19 @@ class MuseFSResilienceAndCliTest(unittest.TestCase):
         self.assertTrue(default_args.demo)
         self.assertEqual(default_args.cache_ttl, 5.0)
         self.assertFalse(default_args.foreground)
+        self.assertFalse(default_args.rw)
 
-        fg_args = cli.build_parser().parse_args(["mount", "--cache-ttl", "3", "-f", "mnt"])
+        fg_args = cli.build_parser().parse_args(["mount", "--cache-ttl", "3", "-f", "--rw", "mnt"])
         self.assertEqual(fg_args.cache_ttl, 3.0)
         self.assertTrue(fg_args.foreground)
+        self.assertTrue(fg_args.rw)
+
+    def test_cmd_mount_passes_writable_flag(self):
+        args = cli.build_parser().parse_args(["mount", "--demo", "--rw", "mnt"])
+        with patch.object(mount, "FUSE", object()), \
+             patch.object(mount, "run_mount") as mock_run:
+            cli.cmd_mount(args)
+        self.assertTrue(mock_run.call_args.kwargs["writable"])
 
     def test_auth_error_writes_to_log_file_in_background_mode(self):
         gw = FakeGateway()
@@ -510,6 +519,266 @@ class MuseFSResilienceAndCliTest(unittest.TestCase):
         gw.close()
 
 
+class MuseFSWritableTest(unittest.TestCase):
+    def test_writable_modes_remote_read_only_access_and_statfs(self):
+        gw = mount.DemoGateway(
+            files={"AGENTS.md": b"hello", "locked.txt": b"nope"},
+            read_only_paths={"locked.txt"},
+        )
+        fs = mount.MuseFS(gw=gw, cache_ttl=5.0, clock=FakeClock(), uid=1000, gid=1000, writable=True)
+
+        self.assertEqual(fs.getattr("/")["st_mode"], stat.S_IFDIR | 0o755)
+        self.assertEqual(fs.getattr("/AGENTS.md")["st_mode"], stat.S_IFREG | 0o644)
+        self.assertEqual(fs.getattr("/locked.txt")["st_mode"], stat.S_IFREG | 0o444)
+        self.assertEqual(fs.statfs("/")["f_flag"], 0)
+
+        self.assertEqual(fs.access("/AGENTS.md", os.W_OK), 0)
+        with self.assertRaises(mount.FuseOSError) as ctx:
+            fs.access("/locked.txt", os.W_OK)
+        self.assertEqual(ctx.exception.errno, errno.EACCES)
+
+        # readdir must preserve remote read_only bits in the warmed stat cache too.
+        fs.invalidate()
+        fs.readdir("/", 0)
+        self.assertEqual(fs.getattr("/AGENTS.md")["st_mode"], stat.S_IFREG | 0o644)
+        self.assertEqual(fs.getattr("/locked.txt")["st_mode"], stat.S_IFREG | 0o444)
+
+    def test_create_random_write_read_buffer_and_flush_to_gateway(self):
+        gw = mount.DemoGateway(files={"AGENTS.md": b"hello"})
+        fs = mount.MuseFS(gw=gw, cache_ttl=5.0, clock=FakeClock(), uid=1000, gid=1000, writable=True)
+
+        fs.readdir("/", 0)
+        fh = fs.create("/new.txt", 0o644)
+        self.assertGreater(fh, 0)
+        self.assertEqual(fs.write("/new.txt", b"world", 6, fh), 5)
+        self.assertEqual(fs.write("/new.txt", b"hello ", 0, fh), 6)
+
+        # Before flush, getattr and read reflect the in-flight buffer.
+        self.assertEqual(fs.getattr("/new.txt", fh)["st_size"], 11)
+        self.assertEqual(fs.read("/new.txt", 20, 0, fh), b"hello world")
+
+        fs.flush("/new.txt", fh)
+        fs.release("/new.txt", fh)
+
+        self.assertIn("new.txt", fs.readdir("/", 0))
+        self.assertEqual(fs.read("/new.txt", 20, 0, 0), b"hello world")
+        self.assertEqual(fs.getattr("/new.txt")["st_size"], 11)
+
+    def test_large_binary_write_chunks_at_32kib_with_append(self):
+        calls = []
+        gw = mount.DemoGateway(files={})
+        real_call = gw.call_json
+
+        def record(method, path_params=None, body=None, query=None, timeout=None):
+            if method == "fs.write":
+                calls.append(dict(body or {}))
+            return real_call(method, path_params, body, query, timeout)
+
+        gw.call_json = record
+        fs = mount.MuseFS(gw=gw, cache_ttl=5.0, clock=FakeClock(), uid=1000, gid=1000, writable=True)
+
+        payload = bytes((i * 29) & 0xFF for i in range(80000))
+        fh = fs.create("/big.bin", 0o644)
+        calls.clear()
+        self.assertEqual(fs.write("/big.bin", payload, 0, fh), len(payload))
+        fs.flush("/big.bin", fh)
+        fs.release("/big.bin", fh)
+
+        self.assertEqual([c["append"] for c in calls], [False, True, True])
+        self.assertEqual(
+            [len(base64.b64decode(c["data_base64"])) for c in calls],
+            [32768, 32768, 80000 - 65536],
+        )
+        self.assertEqual(fs.read("/big.bin", len(payload) + 16, 0, 0), payload)
+
+    def test_open_patch_truncate_and_remote_read_only_rejection(self):
+        gw = mount.DemoGateway(
+            files={"edit.txt": b"0123456789", "locked.txt": b"secret"},
+            read_only_paths={"locked.txt"},
+        )
+        fs = mount.MuseFS(gw=gw, cache_ttl=5.0, clock=FakeClock(), uid=1000, gid=1000, writable=True)
+
+        # Random-offset patch via O_RDWR without truncation
+        fh = fs.open("/edit.txt", os.O_RDWR)
+        self.assertEqual(fs.write("/edit.txt", b"AB", 3, fh), 2)
+        self.assertEqual(fs.read("/edit.txt", 10, 0, fh), b"012AB56789")
+        fs.fsync("/edit.txt", 0, fh)
+        fs.release("/edit.txt", fh)
+        self.assertEqual(fs.read("/edit.txt", 10, 0, 0), b"012AB56789")
+
+        # Standalone truncate shrink + zero-extend
+        fs.truncate("/edit.txt", 4)
+        self.assertEqual(fs.read("/edit.txt", 10, 0, 0), b"012A")
+        fs.truncate("/edit.txt", 6)
+        self.assertEqual(fs.read("/edit.txt", 10, 0, 0), b"012A\x00\x00")
+
+        # O_WRONLY | O_TRUNC with no write still truncates to 0 bytes on release
+        fh2 = fs.open("/edit.txt", os.O_WRONLY | os.O_TRUNC)
+        fs.release("/edit.txt", fh2)
+        self.assertEqual(fs.read("/edit.txt", 10, 0, 0), b"")
+        self.assertEqual(fs.getattr("/edit.txt")["st_size"], 0)
+
+        # Remote read_only file rejects writable open and truncate with EACCES
+        with self.assertRaises(mount.FuseOSError) as ctx:
+            fs.open("/locked.txt", os.O_WRONLY)
+        self.assertEqual(ctx.exception.errno, errno.EACCES)
+        with self.assertRaises(mount.FuseOSError) as ctx:
+            fs.truncate("/locked.txt", 0)
+        self.assertEqual(ctx.exception.errno, errno.EACCES)
+        self.assertEqual(fs.read("/locked.txt", 10, 0, 0), b"secret")
+
+    def test_mkdir_rmdir_and_unlink_posix_semantics(self):
+        gw = mount.DemoGateway(
+            files={"sub/a.txt": b"hi", "locked.txt": b"ro"},
+            read_only_paths={"locked.txt"},
+        )
+        fs = mount.MuseFS(gw=gw, cache_ttl=5.0, clock=FakeClock(), uid=1000, gid=1000, writable=True)
+
+        # mkdir new dir, duplicate -> EEXIST, existing file -> EEXIST, missing parent -> ENOENT
+        fs.readdir("/", 0)
+        fs.mkdir("/newdir", 0o755)
+        self.assertIn("newdir", fs.readdir("/", 0))
+        with self.assertRaises(mount.FuseOSError) as ctx:
+            fs.mkdir("/newdir", 0o755)
+        self.assertEqual(ctx.exception.errno, errno.EEXIST)
+        with self.assertRaises(mount.FuseOSError) as ctx:
+            fs.mkdir("/locked.txt", 0o755)
+        self.assertEqual(ctx.exception.errno, errno.EEXIST)
+        with self.assertRaises(mount.FuseOSError) as ctx:
+            fs.mkdir("/missing/child", 0o755)
+        self.assertEqual(ctx.exception.errno, errno.ENOENT)
+
+        # rmdir non-empty -> ENOTEMPTY, file -> ENOTDIR, missing -> ENOENT, root -> EBUSY
+        with self.assertRaises(mount.FuseOSError) as ctx:
+            fs.rmdir("/sub")
+        self.assertEqual(ctx.exception.errno, errno.ENOTEMPTY)
+        with self.assertRaises(mount.FuseOSError) as ctx:
+            fs.rmdir("/sub/a.txt")
+        self.assertEqual(ctx.exception.errno, errno.ENOTDIR)
+        with self.assertRaises(mount.FuseOSError) as ctx:
+            fs.rmdir("/no-such-dir")
+        self.assertEqual(ctx.exception.errno, errno.ENOENT)
+        with self.assertRaises(mount.FuseOSError) as ctx:
+            fs.rmdir("/")
+        self.assertEqual(ctx.exception.errno, errno.EBUSY)
+
+        # unlink dir -> EISDIR, missing -> ENOENT, read_only -> EACCES
+        with self.assertRaises(mount.FuseOSError) as ctx:
+            fs.unlink("/sub")
+        self.assertEqual(ctx.exception.errno, errno.EISDIR)
+        with self.assertRaises(mount.FuseOSError) as ctx:
+            fs.unlink("/no-such-file")
+        self.assertEqual(ctx.exception.errno, errno.ENOENT)
+        with self.assertRaises(mount.FuseOSError) as ctx:
+            fs.unlink("/locked.txt")
+        self.assertEqual(ctx.exception.errno, errno.EACCES)
+
+        # unlink file then rmdir now-empty dir
+        fs.unlink("/sub/a.txt")
+        with self.assertRaises(mount.FuseOSError) as ctx:
+            fs.getattr("/sub/a.txt")
+        self.assertEqual(ctx.exception.errno, errno.ENOENT)
+        fs.rmdir("/sub")
+        self.assertNotIn("sub", fs.readdir("/", 0))
+
+        # unlinking an open dirty file must not resurrect it on release
+        fh = fs.create("/ephemeral.txt", 0o644)
+        fs.write("/ephemeral.txt", b"temp", 0, fh)
+        fs.unlink("/ephemeral.txt")
+        fs.release("/ephemeral.txt", fh)
+        with self.assertRaises(mount.FuseOSError) as ctx:
+            fs.getattr("/ephemeral.txt")
+        self.assertEqual(ctx.exception.errno, errno.ENOENT)
+
+    def test_rename_atomic_overwrite_dirty_flush_and_subtree_invalidation(self):
+        gw = mount.DemoGateway(
+            files={"a.txt": b"old-a", "b.txt": b"old-b", "d1/inner.txt": b"in", "locked.txt": b"ro"},
+            read_only_paths={"locked.txt"},
+        )
+        fs = mount.MuseFS(gw=gw, cache_ttl=5.0, clock=FakeClock(), uid=1000, gid=1000, writable=True)
+
+        # Flush dirty handle before rename and atomically overwrite existing file
+        fh = fs.open("/a.txt", os.O_WRONLY | os.O_TRUNC)
+        fs.write("/a.txt", b"fresh-a", 0, fh)
+        fs.rename("/a.txt", "/b.txt")
+        fs.release("/b.txt", fh)
+        self.assertEqual(fs.read("/b.txt", 20, 0, 0), b"fresh-a")
+        with self.assertRaises(mount.FuseOSError) as ctx:
+            fs.getattr("/a.txt")
+        self.assertEqual(ctx.exception.errno, errno.ENOENT)
+
+        # Rename directory invalidates cached children under old path
+        self.assertEqual(fs.getattr("/d1/inner.txt")["st_size"], 2)
+        fs.rename("/d1", "/d2")
+        with self.assertRaises(mount.FuseOSError) as ctx:
+            fs.getattr("/d1/inner.txt")
+        self.assertEqual(ctx.exception.errno, errno.ENOENT)
+        self.assertEqual(fs.read("/d2/inner.txt", 10, 0, 0), b"in")
+
+        # Type mismatch & read_only target protections
+        with self.assertRaises(mount.FuseOSError) as ctx:
+            fs.rename("/b.txt", "/d2")
+        self.assertEqual(ctx.exception.errno, errno.EISDIR)
+        with self.assertRaises(mount.FuseOSError) as ctx:
+            fs.rename("/d2", "/b.txt")
+        self.assertEqual(ctx.exception.errno, errno.ENOTDIR)
+        with self.assertRaises(mount.FuseOSError) as ctx:
+            fs.rename("/b.txt", "/locked.txt")
+        self.assertEqual(ctx.exception.errno, errno.EACCES)
+
+    def test_metadata_noops_and_unsupported_ops_in_rw_mode(self):
+        gw = mount.DemoGateway(
+            files={"a.txt": b"x", "locked.txt": b"ro"},
+            read_only_paths={"locked.txt"},
+        )
+        fs = mount.MuseFS(gw=gw, cache_ttl=5.0, clock=FakeClock(), uid=1000, gid=1000, writable=True)
+
+        self.assertEqual(fs.utimens("/a.txt"), 0)
+        self.assertEqual(fs.chmod("/a.txt", 0o600), 0)
+        self.assertEqual(fs.chown("/a.txt", 1000, 1000), 0)
+        self.assertEqual(fs.chown("/a.txt", -1, -1), 0)
+
+        with self.assertRaises(mount.FuseOSError) as ctx:
+            fs.chown("/a.txt", 0, 0)
+        self.assertEqual(ctx.exception.errno, errno.EPERM)
+
+        for op in (lambda: fs.utimens("/locked.txt"), lambda: fs.chmod("/locked.txt", 0o644)):
+            with self.assertRaises(mount.FuseOSError) as ctx:
+                op()
+            self.assertEqual(ctx.exception.errno, errno.EACCES)
+
+        for op in (
+            lambda: fs.symlink("/sym", "/a.txt"),
+            lambda: fs.link("/lnk", "/a.txt"),
+            lambda: fs.mknod("/dev", stat.S_IFREG | 0o644, 0),
+            lambda: fs.setxattr("/a.txt", "user.x", b"1", 0),
+            lambda: fs.removexattr("/a.txt", "user.x"),
+            lambda: fs.fallocate("/a.txt", 0, 0, 10, 0),
+        ):
+            with self.assertRaises(mount.FuseOSError) as ctx:
+                op()
+            self.assertEqual(ctx.exception.errno, errno.ENOSYS)
+
+    def test_mutating_calls_do_not_blindly_retry_on_transient_error(self):
+        attempts = []
+
+        def factory():
+            gw = mount.DemoGateway(files={"a.txt": b"x"})
+            def flaky(method, path_params=None, body=None, query=None, timeout=None):
+                attempts.append(method)
+                if method == "fs.mkdir":
+                    raise GatewayError(503, "dropped mid-flight")
+                return mount.DemoGateway.call_json(gw, method, path_params, body, query, timeout)
+            gw.call_json = flaky
+            return gw
+
+        fs = mount.MuseFS(gw_factory=factory, cache_ttl=5.0, clock=FakeClock(), uid=1000, gid=1000, writable=True)
+        with self.assertRaises(mount.FuseOSError) as ctx:
+            fs.mkdir("/newdir", 0o755)
+        self.assertEqual(ctx.exception.errno, errno.EIO)
+        self.assertEqual(attempts, ["fs.mkdir"])
+
+
 class LiveFuse3DemoMountTest(unittest.TestCase):
     @unittest.skipUnless(
         mount.FUSE is not None
@@ -551,6 +820,83 @@ class LiveFuse3DemoMountTest(unittest.TestCase):
                     with open(os.path.join(mnt, "AGENTS.md"), "wb"):
                         pass
                 self.assertEqual(ctx.exception.errno, errno.EROFS)
+
+                um = subprocess.run(
+                    [sys.executable, "-m", "muse_cli", "umount", mnt],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                self.assertEqual(um.returncode, 0, um.stderr)
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and os.path.ismount(mnt):
+                    time.sleep(0.05)
+                self.assertFalse(os.path.ismount(mnt))
+            finally:
+                if os.path.ismount(mnt):
+                    subprocess.run(["fusermount3", "-uz", mnt], check=False, timeout=5)
+
+    @unittest.skipUnless(
+        mount.FUSE is not None
+        and os.path.exists("/dev/fuse")
+        and shutil.which("fusermount3") is not None,
+        "requires mfusepy, /dev/fuse, and fusermount3",
+    )
+    def test_demo_rw_mount_create_write_chunked_rename_mkdir_unlink_and_unmount(self):
+        with _workspace_tempdir("muse-fuse-rw-smoke-") as mnt:
+            res = subprocess.run(
+                [sys.executable, "-m", "muse_cli", "mount", "--demo", "--rw", mnt],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if res.returncode != 0:
+                self.skipTest(f"fusermount3 unavailable in this environment: {res.stderr.strip()}")
+            try:
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and not os.path.ismount(mnt):
+                    time.sleep(0.05)
+                self.assertTrue(os.path.ismount(mnt), "mountpoint did not mount within 5s")
+
+                # mkdir + >64 KiB binary write (exercises 32 KiB append chunking)
+                sub = os.path.join(mnt, "rw_dir")
+                os.mkdir(sub)
+                big_path = os.path.join(sub, "big.bin")
+                payload = bytes((i * 17) & 0xFF for i in range(75000))
+                with open(big_path, "wb") as fh:
+                    fh.write(payload)
+                with open(big_path, "rb") as fh:
+                    self.assertEqual(fh.read(), payload)
+
+                # Random-offset pwrite + truncate + utime + chmod
+                edit_path = os.path.join(sub, "edit.txt")
+                with open(edit_path, "wb") as fh:
+                    fh.write(b"0123456789")
+                fd = os.open(edit_path, os.O_RDWR)
+                try:
+                    os.pwrite(fd, b"XY", 4)
+                    os.ftruncate(fd, 8)
+                finally:
+                    os.close(fd)
+                os.utime(edit_path, None)
+                os.chmod(edit_path, 0o600)
+                with open(edit_path, "rb") as fh:
+                    self.assertEqual(fh.read(), b"0123XY67")
+
+                # Editor-style atomic overwrite rename
+                tmp_path = os.path.join(sub, ".edit.tmp")
+                with open(tmp_path, "wb") as fh:
+                    fh.write(b"atomic-save")
+                os.replace(tmp_path, edit_path)
+                with open(edit_path, "rb") as fh:
+                    self.assertEqual(fh.read(), b"atomic-save")
+                self.assertFalse(os.path.exists(tmp_path))
+
+                # unlink + rmdir
+                os.unlink(big_path)
+                os.unlink(edit_path)
+                os.rmdir(sub)
+                self.assertFalse(os.path.exists(sub))
 
                 um = subprocess.run(
                     [sys.executable, "-m", "muse_cli", "umount", mnt],

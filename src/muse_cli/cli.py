@@ -1819,6 +1819,7 @@ def cmd_mount(args):
             foreground=args.foreground,
             allow_other=args.allow_other,
             log_file=os.path.join(CONFIG_DIR, "mount.log"),
+            writable=args.rw,
         )
     except RuntimeError as e:
         print(f"error: {e}", file=sys.stderr)
@@ -1903,13 +1904,16 @@ def build_parser():
     p.add_argument("--demo", action="store_true",
                    help="made-up data, no network")
     p.set_defaults(fn=cmd_acp)
-    p = sub.add_parser("mount", help="mount the personal VM root read-only via FUSE3",
-                       description="Mount your personal muse.ai VM root directory read-only using "
-                                   "FUSE3. Needs the optional `mount` extra "
-                                   "(`pip install 'muse-cli[mount]'` or `uv pip install 'muse-cli[mount]'`). "
-                                   "Daemonizes into the background by default (logs to "
-                                   "~/.config/muse-cli/mount.log); unmount with `muse-cli umount <dir>`.")
+    p = sub.add_parser("mount", help="mount the personal VM root via FUSE3 (read-only by default)",
+                       description="Mount your personal muse.ai VM root directory using FUSE3 "
+                                   "(read-only by default; pass --rw to allow writes). Needs the "
+                                   "optional `mount` extra (`pip install 'muse-cli[mount]'` or "
+                                   "`uv pip install 'muse-cli[mount]'`). Daemonizes into the "
+                                   "background by default (logs to ~/.config/muse-cli/mount.log); "
+                                   "unmount with `muse-cli umount <dir>`.")
     p.add_argument("mountpoint", help="existing directory to mount onto")
+    p.add_argument("--rw", action="store_true",
+                   help="mount read-write instead of read-only")
     p.add_argument("--cache-ttl", type=float, default=5.0,
                    help="seconds to cache directory listings and file metadata (default: 5)")
     p.add_argument("-f", "--foreground", action="store_true",

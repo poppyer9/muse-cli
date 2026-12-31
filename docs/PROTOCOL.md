@@ -123,6 +123,34 @@ chat / feed / goals / ideas / sessions / ...
   the stateful Noise decrypt (fatal BAD_DECRYPT). `Gateway` serializes
   receives with a lock as a backstop, but callers must still keep exactly
   one frame consumer at a time (`send` makes sequential unary calls only).
+- **VM filesystem (`fs.*`, verified live):** paths are relative to the VM root
+  with no leading slash (`""` for root, `"workspace/foo.txt"`).
+  - `fs.list` (`{"path"}`) → `{"path", "entries": [{name, type: "file"|"directory",
+    size?, modifiedAt, read_only}]}`.
+  - `fs.stat` (`{"path"}`) → `{"ok": true, "result": {path, kind, size,
+    modified_ms, read_only}}`; `fs.stats` (`{"paths": [...]}`) batches stat.
+  - `fs.read` (`{"path", "offset", "len"}`) → `{"ok": true, "result": {path,
+    offset, len, eof, data_base64, text?, read_only}}` (true byte-range `pread`).
+  - `fs.mkdir` (`{"path", "recursive"}`) → `{"path", "created": true|false}`.
+    Duplicate directories return 200 with `created: false` (even when
+    `recursive: false`); an existing file returns 400 `path is not a directory`;
+    missing parent with `recursive: false` returns 404.
+  - `fs.write` (`{"path", "overwrite", "append", "create_parent",
+    "data_base64"|"text"}`) → `{"path", "bytes_written", "append"}`. No
+    `offset` support (ignored; overwrites whole file). `append: true` creates
+    or appends cleanly; empty `data_base64: ""` writes 0 bytes; `overwrite:
+    false, append: false` on an existing file returns 409 `already_exists`;
+    writing to a directory returns 400 `path is a directory`. Because
+    `Gateway._send_envelope()` sends one Noise frame per request (`<= 65,535`
+    bytes), callers writing large files split into <=32 KiB raw chunks
+    (`append: false` for chunk 0, `append: true` for chunks 1..N).
+  - `fs.rename` (`{"source", "destination", "create_parent", "overwrite"?: bool}`)
+    → `{"source", "destination"}`. Defaults to `overwrite: false` (409
+    `destination already exists`); `overwrite: true` atomically replaces an
+    existing file.
+  - `fs.delete` (`{"path", "recursive"}`) → `{"path"}`. Non-empty directory
+    with `recursive: false` returns 400 `directory not empty`; deleting a
+    nonexistent path returns 200 (idempotent, not 404).
 - **Agent files** (`sandbox://workspace/<p>` in `payload.data.videos[]` /
   `images[]` / `fallback_text`): each entry carries `mime`, `byte_len` and
   `variants.original = https://<vm>.metaaivm.com/media/raw/workspace/<p>`.

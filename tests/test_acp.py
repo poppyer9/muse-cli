@@ -5305,7 +5305,7 @@ class LiveStreamTest(unittest.TestCase):
             srv.close()
         self.assertTrue(activities[0].closed.is_set())
 
-    def test_activity_stream_isolation_subagent_kind_idle_finalization_and_auth_error(self):
+    def test_activity_stream_isolation_subagent_kind_and_idle_finalization(self):
         chats = []
         activities = []
         srv, gw, clock, writer = self._make(
@@ -5443,6 +5443,131 @@ class LiveStreamTest(unittest.TestCase):
                 "kind": "edit",
                 "content": [{"type": "content", "content": {"type": "text", "text": "1 file changed"}}],
             })
+
+            # Kind reverting to "other" does not reset stored kind or cause a redundant re-emit.
+            activities[0].push({
+                "event": "activity.updated",
+                "payload": {
+                    "type": "goal",
+                    "details": {
+                        "activity_thread_agent_id": "agent-main",
+                        "goal_actions": [{
+                            "id": "ga-sub",
+                            "agent_depth": 1,
+                            "status": "FAILED",
+                            "icon": "other_icon",
+                            "title": "Search timed out",
+                            "subtitle": "timeout after 10s",
+                        }],
+                    },
+                },
+            })
+            activities[0].push({
+                "event": "activity.updated",
+                "payload": {
+                    "type": "goal",
+                    "details": {
+                        "activity_thread_agent_id": "agent-main",
+                        "goal_actions": [{
+                            "id": "ga-sub",
+                            "agent_depth": 1,
+                            "status": "FAILED",
+                            "icon": "web_search",
+                            "title": "Search timed out",
+                            "subtitle": "timeout after 10s",
+                        }],
+                    },
+                },
+            })
+            self.assertTrue(self._wait_until(lambda: srv._activity.q.qsize() >= 2))
+            srv.tick()
+            sub_updates = [
+                u["update"] for u in writer.updates("main")
+                if u["update"].get("toolCallId") == "ga-sub"
+            ]
+            self.assertEqual(len(sub_updates), 2)
+
+            # Late single-shot SUCCESS frame for a goal started during the active turn emits cleanly.
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 4, "method": "session/prompt",
+                "params": {"sessionId": "main", "prompt": [{"type": "text", "text": "time?"}]},
+            }))
+            activities[0].push({
+                "event": "activity.updated",
+                "payload": {
+                    "type": "goal",
+                    "status": "pending",
+                    "message_id": "activity_thread:g-late",
+                    "details": {
+                        "activity_thread_agent_id": "agent-main",
+                        "goal": {"id": "activity_thread:g-late"},
+                        "goal_actions": [],
+                    },
+                },
+            })
+            self.assertTrue(self._wait_until(lambda: srv._activity.q.qsize() >= 1))
+            srv.tick()
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 5, "method": "session/cancel",
+                "params": {"sessionId": "main"},
+            }))
+            activities[0].push({
+                "event": "activity.updated",
+                "payload": {
+                    "type": "goal",
+                    "status": "pending",
+                    "message_id": "activity_thread:g-late",
+                    "details": {
+                        "activity_thread_agent_id": "agent-main",
+                        "goal": {"id": "activity_thread:g-late"},
+                        "goal_actions": [{
+                            "id": "ga-late-shot",
+                            "status": "SUCCESS",
+                            "title": "Checked time",
+                            "subtitle": "11:00 CST",
+                        }],
+                    },
+                },
+            })
+            activities[0].push({
+                "event": "activity.updated",
+                "payload": {
+                    "type": "goal",
+                    "status": "success",
+                    "message_id": "activity_thread:g-late",
+                    "details": {
+                        "activity_thread_agent_id": "agent-main",
+                        "goal": {"id": "activity_thread:g-late"},
+                        "goal_actions": [],
+                    },
+                },
+            })
+            self.assertTrue(self._wait_until(lambda: srv._activity.q.qsize() >= 2))
+            srv.tick()
+            late = [
+                u["update"] for u in writer.updates("main")
+                if u["update"].get("toolCallId") == "ga-late-shot"
+            ]
+            self.assertEqual(len(late), 1)
+            self.assertEqual(late[0]["status"], "completed")
+            self.assertNotIn("activity_thread:g-late", srv.sessions["main"].active_goal_ids)
+
+            # MAX_TOOLS cap evicts oldest entries.
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 6, "method": "session/prompt",
+                "params": {"sessionId": "main", "prompt": [{"type": "text", "text": "many"}]},
+            }))
+            many = [{"id": f"ga-{i}", "status": "RUNNING", "title": f"Step {i}"} for i in range(acp.MAX_TOOLS + 5)]
+            srv._handle_activity_event({
+                "event": "activity.updated",
+                "payload": {
+                    "type": "goal",
+                    "details": {"activity_thread_agent_id": "agent-main", "goal_actions": many},
+                },
+            })
+            self.assertEqual(len(srv.sessions["main"].emitted_tools), acp.MAX_TOOLS)
+            self.assertNotIn("ga-0", srv.sessions["main"].emitted_tools)
+            self.assertIn(f"ga-{acp.MAX_TOOLS + 4}", srv.sessions["main"].emitted_tools)
         finally:
             srv.close()
 
@@ -5491,6 +5616,39 @@ class LiveStreamTest(unittest.TestCase):
                 "params": {"sessionId": "side-del"},
             }))
             self.assertNotIn("agent-del", srv2._agent_sessions)
+
+            # Deleting the last non-lazy session stops streams even when a lazy session remains.
+            srv2.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 3, "method": "session/new",
+                "params": {"cwd": "/repo"},
+            }))
+            srv2.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 4, "method": "session/load",
+                "params": {"sessionId": "side-404", "cwd": "/repo"},
+            }))
+            self.assertTrue(self._wait_until(lambda: len(chats2) == 2 and chats2[1].started.is_set()))
+            chats2[1].push({"type": "res", "payload": {"agent_id": "agent-404", "session_id": "side-404", "is_thread": True}})
+            self.assertTrue(self._wait_until(lambda: srv2._stream.q.qsize() >= 1))
+            srv2.tick()
+            self.assertEqual(srv2._agent_sessions.get("agent-404"), "side-404")
+
+            # 404 during poll prunes _agent_sessions too.
+            gw2.fail = GatewayError(404, "not found")
+            clock2.advance(srv2.idle_poll)
+            srv2.tick()
+            self.assertNotIn("agent-404", srv2._agent_sessions)
+
+            # Reload then delete when only lazy session remains -> streams stop.
+            gw2.fail = None
+            srv2.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 5, "method": "session/load",
+                "params": {"sessionId": "side-last", "cwd": "/repo"},
+            }))
+            srv2.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 6, "method": "session/delete",
+                "params": {"sessionId": "side-last"},
+            }))
+            self.assertTrue(acts2[0].closed.is_set())
         finally:
             srv2.close()
 

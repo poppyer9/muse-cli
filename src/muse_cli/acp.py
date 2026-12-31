@@ -304,6 +304,7 @@ class _SessionState:
         self.last_activity = None
         self.last_subagent_count = 0
         self.emitted_tools = {}
+        self.active_goal_ids = set()
         self.turn = None
         self.next_poll = 0.0
 
@@ -625,7 +626,7 @@ class _StreamWorker:
             self.stop_ev.wait(backoff)
 
 
-class _ChatStream:
+class _EventStream:
     """Dedicated background subscription consumer pushing into a Queue."""
 
     def __init__(self, cfg_fn, connect_fn, method="chat.subscribe", body=None):
@@ -768,9 +769,9 @@ class Server:
         self.cwd_file = cwd_file
         self.stream_debounce = stream_debounce
         self.max_wait = max_wait
-        self._stream = _ChatStream(self.config, stream_connect) if stream_connect is not None else None
+        self._stream = _EventStream(self.config, stream_connect) if stream_connect is not None else None
         self._activity = (
-            _ChatStream(
+            _EventStream(
                 self.config,
                 activity_connect,
                 method="activity.subscribe",
@@ -1217,82 +1218,92 @@ class Server:
         st = self.sessions.get(acp_id) if acp_id else None
         if st is None:
             return
+        goal = payload.get("goal")
+        goal_id = (goal.get("id") if isinstance(goal, dict) else None) or payload.get("message_id")
+        if not isinstance(goal_id, str):
+            goal_id = None
+        goal_status = str(payload.get("status") or "").strip().lower()
+        goal_in_turn = st.turn is not None
+        if goal_id and goal_in_turn and goal_status in ("", "pending", "running"):
+            if len(st.active_goal_ids) >= MAX_PENDING and goal_id not in st.active_goal_ids:
+                st.active_goal_ids.pop()
+            st.active_goal_ids.add(goal_id)
+        allow_new = goal_in_turn or (goal_id is not None and goal_id in st.active_goal_ids)
         actions = details.get("goal_actions")
-        if not isinstance(actions, list):
-            return
-        for action in actions:
-            parsed = _normalize_goal_action(action)
-            if parsed is None:
+        if isinstance(actions, list):
+            for action in actions:
+                parsed = _normalize_goal_action(action)
+                if parsed is None:
+                    continue
+                call_id, status, title, kind, subtitle = parsed
+                content = [{"type": "content", "content": {"type": "text", "text": subtitle}}] if subtitle else None
+                prev = st.emitted_tools.get(call_id)
+                if prev is None:
+                    # Emit new tool calls only for the active turn or a goal
+                    # started during it (late single-shot SUCCESS frames can
+                    # land just after task.status=completed).
+                    if not allow_new:
+                        continue
+                    update = {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": call_id,
+                        "title": title,
+                        "kind": kind,
+                        "status": status,
+                    }
+                    if content is not None:
+                        update["content"] = content
+                    effective_kind = kind
+                else:
+                    prev_status, prev_title, prev_kind, prev_subtitle = prev
+                    effective_kind = kind if kind != "other" else prev_kind
+                    if (status, title, effective_kind, subtitle) == prev:
+                        continue
+                    update = {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": call_id,
+                    }
+                    if status != prev_status:
+                        update["status"] = status
+                    if title != prev_title:
+                        update["title"] = title
+                    if effective_kind != prev_kind:
+                        update["kind"] = effective_kind
+                    if content is not None and subtitle != prev_subtitle:
+                        update["content"] = content
+                    if len(update) == 2:
+                        continue
+                st.emitted_tools[call_id] = (status, title, effective_kind, subtitle)
+                while len(st.emitted_tools) > MAX_TOOLS:
+                    st.emitted_tools.pop(next(iter(st.emitted_tools)))
+                self._update(st.acp_id, update)
+                self._extend_inactivity(st)
+        if goal_id and goal_status not in ("", "pending", "running"):
+            st.active_goal_ids.discard(goal_id)
+
+    def _drain_one(self, stream, on_event, auth_target_fn=None):
+        if stream is None:
+            return True
+        for kind, acp_id, gen, payload in stream.drain():
+            if not stream.is_current(gen):
                 continue
-            call_id, status, title, kind, subtitle = parsed
-            prev = st.emitted_tools.get(call_id)
-            if prev is None:
-                # Emit new tool calls only during an active turn; updates for
-                # already-emitted cards may still arrive right after end_turn.
-                if st.turn is None:
-                    continue
-                update = {
-                    "sessionUpdate": "tool_call",
-                    "toolCallId": call_id,
-                    "title": title,
-                    "kind": kind,
-                    "status": status,
-                }
-                if subtitle:
-                    update["content"] = [{"type": "content", "content": {"type": "text", "text": subtitle}}]
-            else:
-                prev_status, prev_title, prev_kind, prev_subtitle = prev
-                if (status, title, kind, subtitle) == prev:
-                    continue
-                update = {
-                    "sessionUpdate": "tool_call_update",
-                    "toolCallId": call_id,
-                }
-                if status != prev_status:
-                    update["status"] = status
-                if title != prev_title:
-                    update["title"] = title
-                if kind != prev_kind and kind != "other":
-                    update["kind"] = kind
-                if subtitle and subtitle != prev_subtitle:
-                    update["content"] = [{"type": "content", "content": {"type": "text", "text": subtitle}}]
-                if len(update) == 2:
-                    continue
-            st.emitted_tools[call_id] = (status, title, kind, subtitle)
-            while len(st.emitted_tools) > MAX_TOOLS:
-                st.emitted_tools.pop(next(iter(st.emitted_tools)))
-            self._update(st.acp_id, update)
-            self._extend_inactivity(st)
+            if kind == "connected":
+                stream.connected = True
+            elif kind == "error":
+                stream.connected = False
+            elif kind == "auth_error":
+                stream.mark_auth_failed()
+                target = auth_target_fn(acp_id) if auth_target_fn is not None else None
+                self._handle_auth_error(payload, target)
+                return False
+            elif kind == "event":
+                on_event(acp_id, payload)
+        return True
 
     def _drain_stream(self):
-        if self._stream is not None:
-            for kind, acp_id, gen, payload in self._stream.drain():
-                if not self._stream.is_current(gen):
-                    continue
-                if kind == "connected":
-                    self._stream.connected = True
-                elif kind == "error":
-                    self._stream.connected = False
-                elif kind == "auth_error":
-                    self._stream.mark_auth_failed()
-                    self._handle_auth_error(payload, self.sessions.get(acp_id))
-                    return
-                elif kind == "event":
-                    self._handle_stream_event(acp_id, payload)
-        if self._activity is not None:
-            for kind, _acp_id, gen, payload in self._activity.drain():
-                if not self._activity.is_current(gen):
-                    continue
-                if kind == "connected":
-                    self._activity.connected = True
-                elif kind == "error":
-                    self._activity.connected = False
-                elif kind == "auth_error":
-                    self._activity.mark_auth_failed()
-                    self._handle_auth_error(payload)
-                    return
-                elif kind == "event":
-                    self._handle_activity_event(payload)
+        if not self._drain_one(self._stream, self._handle_stream_event, self.sessions.get):
+            return
+        self._drain_one(self._activity, lambda _acp_id, data: self._handle_activity_event(data))
 
     def reply(self, rpc_id, result):
         self.send({"jsonrpc": "2.0", "id": rpc_id, "result": result})
@@ -1820,7 +1831,7 @@ class Server:
             self._last_session_id = None
         self._sync_idle_drop()
         if not is_lazy and (self._stream is not None or self._activity is not None):
-            if not self.sessions:
+            if self._desired_stream_session() is None:
                 self._stop_stream()
             else:
                 self._request_stream_sync(immediate=False)
@@ -1867,6 +1878,7 @@ class Server:
             st.last_activity = old.last_activity
             st.last_subagent_count = old.last_subagent_count
             st.emitted_tools = dict(old.emitted_tools)
+            st.active_goal_ids = set(old.active_goal_ids)
             for ev in events:
                 seq = ev.get("seq") or 0
                 if seq > st.turn.baseline and _display_text_ready(ev) and cli.is_reply(ev, st.turn.baseline):

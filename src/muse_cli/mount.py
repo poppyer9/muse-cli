@@ -1015,7 +1015,7 @@ def run_mount(mountpoint, gw_factory, cache_ttl=5.0, foreground=False,
         ops.close()
 
 
-def run_umount(mountpoint):
+def run_unmount(mountpoint):
     mountpoint = os.path.abspath(mountpoint)
     for binary, args in (("fusermount3", ["-u"]), ("fusermount", ["-u"]), ("umount", [])):
         exe = shutil.which(binary)

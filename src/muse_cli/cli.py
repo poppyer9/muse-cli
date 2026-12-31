@@ -1826,10 +1826,10 @@ def cmd_mount(args):
         sys.exit(2)
 
 
-def cmd_umount(args):
+def cmd_unmount(args):
     from . import mount
     try:
-        mount.run_umount(args.mountpoint)
+        mount.run_unmount(args.mountpoint)
     except RuntimeError as e:
         print(f"error: {e}", file=sys.stderr)
         sys.exit(2)
@@ -1910,7 +1910,7 @@ def build_parser():
                                    "optional `mount` extra (`pip install 'muse-cli[mount]'` or "
                                    "`uv pip install 'muse-cli[mount]'`). Daemonizes into the "
                                    "background by default (logs to ~/.config/muse-cli/mount.log); "
-                                   "unmount with `muse-cli umount <dir>`.")
+                                   "unmount with `muse-cli unmount <dir>`.")
     p.add_argument("mountpoint", help="existing directory to mount onto")
     p.add_argument("--rw", action="store_true",
                    help="mount read-write instead of read-only")
@@ -1923,10 +1923,10 @@ def build_parser():
     p.add_argument("--demo", action="store_true",
                    help="mount a synthetic in-memory tree; never touches muse.ai")
     p.set_defaults(fn=cmd_mount)
-    p = sub.add_parser("umount", help="unmount a FUSE3 VM mount",
+    p = sub.add_parser("unmount", help="unmount a FUSE3 VM mount",
                        description="Unmount a directory previously mounted with `muse-cli mount`.")
     p.add_argument("mountpoint", help="mounted directory to unmount")
-    p.set_defaults(fn=cmd_umount)
+    p.set_defaults(fn=cmd_unmount)
     sub.add_parser("status", help="VM, session count, unread, identity").set_defaults(fn=cmd_status)
     p = sub.add_parser("threads", help="list chats and side chats")
     p.add_argument("--all", dest="archived", action="store_true", help="include archived")

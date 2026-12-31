@@ -306,7 +306,7 @@ muse-cli session-archive <id>                     # also: pin, unpin, unarchive,
 muse-cli seen <thread-id>
 muse-cli wake
 muse-cli mount <dir>                              # mount the VM root via FUSE3, read-only by default (`pip install 'muse-cli[mount]'`; `--rw`, `--cache-ttl`, `--allow-other`, `-f`, `--demo`)
-muse-cli umount <dir>                             # unmount a FUSE3 VM mount
+muse-cli unmount <dir>                            # unmount a FUSE3 VM mount
 muse-cli raw <method> --body '{}'                 # escape hatch: any of 457 gateway methods (--param, --query, -o)
 ```
 

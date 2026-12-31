@@ -475,11 +475,11 @@ class MuseFSResilienceAndCliTest(unittest.TestCase):
             self.assertIn("muse-cli auth export", text)
             self.assertEqual(stat.S_IMODE(os.stat(fs._log_file).st_mode), 0o600)
 
-    def test_run_umount_prefers_fusermount3_and_falls_back_to_umount(self):
+    def test_run_unmount_prefers_fusermount3_and_falls_back_to_umount(self):
         ok = subprocess.CompletedProcess([], 0, "", "")
         with patch.object(mount.shutil, "which", side_effect=lambda c: "/usr/bin/fusermount3" if c == "fusermount3" else None), \
              patch.object(mount.subprocess, "run", return_value=ok) as mock_run:
-            mount.run_umount("mnt")
+            mount.run_unmount("mnt")
         mock_run.assert_called_once_with(
             ["/usr/bin/fusermount3", "-u", os.path.abspath("mnt")],
             capture_output=True, text=True,
@@ -487,7 +487,7 @@ class MuseFSResilienceAndCliTest(unittest.TestCase):
 
         with patch.object(mount.shutil, "which", side_effect=lambda c: "/sbin/umount" if c == "umount" else None), \
              patch.object(mount.subprocess, "run", return_value=ok) as mock_run:
-            mount.run_umount("mnt")
+            mount.run_unmount("mnt")
         mock_run.assert_called_once_with(
             ["/sbin/umount", os.path.abspath("mnt")],
             capture_output=True, text=True,
@@ -497,16 +497,16 @@ class MuseFSResilienceAndCliTest(unittest.TestCase):
         with patch.object(mount.shutil, "which", return_value="/usr/bin/fusermount3"), \
              patch.object(mount.subprocess, "run", return_value=fail):
             with self.assertRaisesRegex(RuntimeError, "entry not found"):
-                mount.run_umount("mnt")
+                mount.run_unmount("mnt")
 
-    def test_cli_umount_works_without_mfusepy(self):
-        args = cli.build_parser().parse_args(["umount", "mnt"])
-        self.assertEqual(args.cmd, "umount")
+    def test_cli_unmount_works_without_mfusepy(self):
+        args = cli.build_parser().parse_args(["unmount", "mnt"])
+        self.assertEqual(args.cmd, "unmount")
         self.assertEqual(args.mountpoint, "mnt")
         with patch.object(mount, "FUSE", None), \
-             patch.object(mount, "run_umount") as mock_umount:
-            cli.cmd_umount(args)
-        mock_umount.assert_called_once_with("mnt")
+             patch.object(mount, "run_unmount") as mock_unmount:
+            cli.cmd_unmount(args)
+        mock_unmount.assert_called_once_with("mnt")
 
     def test_demo_gateway_serves_tree_and_chunks(self):
         gw = mount.DemoGateway(max_read_chunk=8)
@@ -910,7 +910,7 @@ class LiveFuse3DemoMountTest(unittest.TestCase):
                 self.assertEqual(ctx.exception.errno, errno.EROFS)
 
                 um = subprocess.run(
-                    [sys.executable, "-m", "muse_cli", "umount", mnt],
+                    [sys.executable, "-m", "muse_cli", "unmount", mnt],
                     capture_output=True,
                     text=True,
                     timeout=5,
@@ -987,7 +987,7 @@ class LiveFuse3DemoMountTest(unittest.TestCase):
                 self.assertFalse(os.path.exists(sub))
 
                 um = subprocess.run(
-                    [sys.executable, "-m", "muse_cli", "umount", mnt],
+                    [sys.executable, "-m", "muse_cli", "unmount", mnt],
                     capture_output=True,
                     text=True,
                     timeout=5,

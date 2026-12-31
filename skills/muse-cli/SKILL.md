@@ -223,7 +223,7 @@ muse-cli travelers                                      # saved traveler profile
 muse-cli avatar                                         # avatar assets (--videos for avatar videos)
 muse-cli export-data -o DIR                             # full data export ZIP (can be hundreds of MB)
 muse-cli mount <dir>                                    # FUSE3 VM mount, read-only by default (`pip install 'muse-cli[mount]'`; --rw, --cache-ttl, --allow-other, -f, --demo)
-muse-cli umount <dir>                                   # unmount a FUSE3 VM mount
+muse-cli unmount <dir>                                  # unmount a FUSE3 VM mount
 ```
 
 Management (visible side effects, confirm with the user first when destructive):
@@ -315,7 +315,7 @@ commands above; use raw only for methods with no wrapper.
   daemonizes into the background by default (logging errors to
   `~/.config/muse-cli/mount.log`), supports `--rw`, `--cache-ttl`,
   `--allow-other`, `-f`/`--foreground`, and `--demo`, and unmounts cleanly with
-  `muse-cli umount <dir>` (or `Ctrl+C` in `-f` mode). Without `--rw` all writes
+  `muse-cli unmount <dir>` (or `Ctrl+C` in `-f` mode). Without `--rw` all writes
   fail with `EROFS`; with `--rw` remote `read_only` entries still fail with
   `EACCES` and writes flush in 32 KiB chunks.
 - Running `muse-cli` with no command opens the full-screen app (or the plain

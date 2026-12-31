@@ -358,7 +358,7 @@ dependencies, which takes a few seconds once per release.
   and `F2` to reopen. If the request changes, review it and choose again.
   Expired requests clear even while offline, and options must fit on screen
   before you can send a decision.
-- In `muse-cli acp`, pending approvals route through `session/request_permission`
+- In `muse-cli acp`, `session/new` allocates a local `acp-<uuid>` placeholder ID and defers creating the side chat on the Muse VM until the first `session/prompt` (persisting the alias in `~/.config/muse-cli/acp-sessions.json`), and `session/list` omits `title` for untitled side chats. Pending approvals route through `session/request_permission`
   (simple 2-option requests or clients without `elicitation.form`) or
   `elicitation/create` (`oneOf`, preserving scopes and revisions), and fresh
   quick-reply choice widgets use `elicitation/create` when supported. Approvals

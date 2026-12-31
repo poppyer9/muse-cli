@@ -356,6 +356,73 @@ class SessionLifecycleTest(unittest.TestCase):
         self.assertNotIn("empty-1", srv.titles)
         self.assertNotIn("empty-2", srv.titles)
 
+        # If a previously titled side chat clears its title, drop the stale cache.
+        gw.sessions = [
+            {"session_id": "titled-1", "title": None, "is_thread": True, "pinned": False,
+             "archived": False, "updated_at_ms": 1700000300000},
+        ]
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "session/list",
+            "params": {"cwd": "/home/user/repo"},
+        }))
+        sessions2 = {s["sessionId"]: s for s in writer.by_id(11)[0]["result"]["sessions"]}
+        self.assertNotIn("title", sessions2["titled-1"])
+        self.assertNotIn("titled-1", srv.titles)
+
+    def test_lazy_session_routes_stream_and_approvals_by_real_sid_and_keeps_alias_bijection(self):
+        gw = FakeGW()
+        stream_gw = FakeStreamGW()
+        writer = FakeWriter()
+        clock = Clock()
+        srv = acp.Server(
+            writer.send,
+            clock=clock,
+            connect=lambda cfg: gw,
+            stream_connect=lambda cfg: stream_gw,
+            cfg={"node_id": "test-node", "cookies_file": ""},
+            settle=2.0,
+        )
+        try:
+            # First create a lazy session and materialize it.
+            srv.handle_line(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": {"cwd": "/r"}}))
+            lazy_id = writer.by_id(1)[0]["result"]["sessionId"]
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 2, "method": "session/prompt",
+                "params": {"sessionId": lazy_id, "prompt": [{"type": "text", "text": "go"}]},
+            }))
+            self.assertTrue(stream_gw.started.wait(timeout=2.0))
+            self.assertEqual(
+                stream_gw.calls[0],
+                ("chat.subscribe", {"capabilities": ["chat_cancel", "delta_stream"], "session_id": "side-1"}),
+            )
+
+            # Create a second unused lazy session so it becomes _last_session_id.
+            srv.handle_line(json.dumps({"jsonrpc": "2.0", "id": 3, "method": "session/new", "params": {"cwd": "/r"}}))
+            unused_lazy = writer.by_id(3)[0]["result"]["sessionId"]
+
+            # Approval scoped to raw side-1 routes to lazy_id, never unused_lazy.
+            self.assertEqual(srv._route_approval_session({"session_id": "side-1"}), lazy_id)
+            self.assertIsNot(srv._route_approval_session({"session_id": "unknown-scope"}), unused_lazy)
+
+            # Recording a second alias for side-1 drops the stale forward mapping.
+            srv._record_alias("acp-replacement", "side-1")
+            self.assertNotIn(lazy_id, srv._aliases)
+            self.assertEqual(srv._aliases["acp-replacement"], "side-1")
+            self.assertEqual(srv._aliases_rev["side-1"], "acp-replacement")
+
+            # Deleting the aliased session clears approvals keyed by raw side-1.
+            srv._approval_rows["apr-1"] = {"id": "apr-1", "session_id": "side-1", "options": []}
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 4, "method": "session/delete",
+                "params": {"sessionId": "acp-replacement"},
+            }))
+            self.assertNotIn("apr-1", srv._approval_rows)
+        finally:
+            stream_gw.closed.set()
+            srv.close()
+
     def test_session_new_is_lazy_until_first_prompt_and_persists_alias(self):
         with tempfile.TemporaryDirectory() as tmp:
             alias_file = os.path.join(tmp, "acp-sessions.json")
@@ -1791,7 +1858,12 @@ class ReviewRegressionTest(unittest.TestCase):
 
         with patch("muse_cli.acp.cli.start_session", return_value={"session_id": 123}):
             srv.handle_line(json.dumps({"jsonrpc": "2.0", "id": 3, "method": "session/new", "params": {}}))
-        self.assertEqual(writer.by_id(3)[0]["error"]["code"], acp.GATEWAY_ERROR)
+            lazy_id = writer.by_id(3)[0]["result"]["sessionId"]
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 4, "method": "session/prompt",
+                "params": {"sessionId": lazy_id, "prompt": [{"type": "text", "text": "hi"}]},
+            }))
+        self.assertEqual(writer.by_id(4)[0]["error"]["code"], acp.GATEWAY_ERROR)
 
     def test_notification_error_is_sanitized_and_not_found_clears_title(self):
         gw = FakeGW()

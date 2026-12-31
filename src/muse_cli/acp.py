@@ -507,7 +507,9 @@ class _ChatStream:
         with self._lock:
             return self.connected and self._target == acp_id
 
-    def watch(self, acp_id):
+    def watch(self, acp_id, gw_sid=_UNSET):
+        if gw_sid is _UNSET:
+            gw_sid = _gw_sid(acp_id)
         with self._lock:
             if self._closed or self._auth_failed:
                 return
@@ -525,7 +527,7 @@ class _ChatStream:
         with self._lock:
             if self._closed or self._auth_failed or gen != self._gen:
                 return
-            worker = _StreamWorker(acp_id, _gw_sid(acp_id), gen, self.cfg_fn, self.connect_fn, self._enqueue)
+            worker = _StreamWorker(acp_id, gw_sid, gen, self.cfg_fn, self.connect_fn, self._enqueue)
             self._worker = worker
             worker.start()
 
@@ -709,6 +711,9 @@ class Server:
             return
         for k, v in raw.items():
             if isinstance(k, str) and k and k != MAIN_SESSION_ID and isinstance(v, str) and v:
+                old_k = self._aliases_rev.get(v)
+                if old_k is not None and old_k != k:
+                    self._aliases.pop(old_k, None)
                 self._aliases[k] = v
                 self._aliases_rev[v] = k
 
@@ -728,6 +733,9 @@ class Server:
             return
         if prev is not None:
             self._aliases_rev.pop(prev, None)
+        old_acp = self._aliases_rev.get(gw_sid)
+        if old_acp is not None and old_acp != acp_id:
+            self._aliases.pop(old_acp, None)
         self._aliases[acp_id] = gw_sid
         self._aliases_rev[gw_sid] = acp_id
         self._save_aliases()
@@ -771,7 +779,7 @@ class Server:
             return
         if immediate or not self._stream.has_target():
             self._stream_switch_at = None
-            self._stream.watch(target)
+            self._stream.watch(target, self._resolve_gw_sid(target))
         else:
             self._stream_switch_at = self.clock() + self.stream_debounce
 
@@ -784,6 +792,7 @@ class Server:
             return self.sessions.get(MAIN_SESSION_ID)
         target = payload.get("session_id")
         if isinstance(target, str) and target:
+            target = self._aliases_rev.get(target, target)
             if target in self.sessions:
                 return self.sessions[target]
             if is_thread is True:
@@ -1188,6 +1197,8 @@ class Server:
             if title is not None:
                 self.titles[acp_id] = title
                 entry["title"] = title
+            else:
+                self.titles.pop(acp_id, None)
             updated = _iso_ms(r.get("updated_at_ms"))
             if updated is not None:
                 entry["updatedAt"] = updated
@@ -1372,22 +1383,26 @@ class Server:
             else:
                 st.turn.extend_deadline(now + self.settle)
 
-    def _forget_session(self, acp_id, stop_reason=None, exc=None):
-        self._drop_alias(acp_id)
-        self._finish_turn(self.sessions.pop(acp_id, None), stop_reason=stop_reason, exc=exc)
+    def _forget_session(self, acp_id, stop_reason=None, exc=None, is_lazy=False, gw_sid=None):
+        if not is_lazy:
+            self._drop_alias(acp_id)
+            self._finish_turn(self.sessions.pop(acp_id, None), stop_reason=stop_reason, exc=exc)
+            match_sids = {acp_id, gw_sid} if gw_sid else {acp_id}
+            for aid, row in list(self._approval_rows.items()):
+                if row.get("session_id") in match_sids:
+                    self._approval_rows.pop(aid, None)
+                    self._resolved_approvals.pop(aid, None)
+                    self._clear_approval_req(aid)
+            self._clear_session_requests(acp_id)
+            self._prompted_choices = {k for k in self._prompted_choices if k[0] != acp_id}
+        else:
+            self.sessions.pop(acp_id, None)
         self.titles.pop(acp_id, None)
         self._drop_cwd(acp_id)
         if self._last_session_id == acp_id:
             self._last_session_id = None
-        for aid, row in list(self._approval_rows.items()):
-            if row.get("session_id") == acp_id:
-                self._approval_rows.pop(aid, None)
-                self._resolved_approvals.pop(aid, None)
-                self._clear_approval_req(aid)
-        self._clear_session_requests(acp_id)
-        self._prompted_choices = {k for k in self._prompted_choices if k[0] != acp_id}
         self._sync_idle_drop()
-        if self._stream is not None:
+        if not is_lazy and self._stream is not None:
             if not self.sessions:
                 self._stop_stream()
             else:
@@ -1514,13 +1529,14 @@ class Server:
             real_sid = d.get("session_id") or d.get("id") if isinstance(d, dict) else None
             if not isinstance(real_sid, str) or not real_sid:
                 raise GatewayError(-1, "session.start returned no session id")
+            # Persist the alias immediately after session.start succeeds so a retry
+            # after a transient baseline/chat.stream failure reuses real_sid instead
+            # of creating a second orphan side chat on the VM.
             existing.lazy = False
             existing.gw_sid = real_sid
             self._record_alias(acp_id, real_sid)
             if isinstance(d.get("title"), str) and d.get("title"):
                 self.titles[acp_id] = d["title"]
-            if self._tap is not None:
-                self._tap.watch_session(real_sid)
             gw_sid = real_sid
             known_max = 0
         else:
@@ -1730,19 +1746,24 @@ class Server:
 
     def _route_approval_session(self, row):
         sid = row.get("session_id")
-        if sid and sid in self.sessions:
-            return sid
-        if self._last_session_id in self.sessions and self.sessions[self._last_session_id].turn is not None:
+        if isinstance(sid, str):
+            mapped = self._aliases_rev.get(sid, sid)
+            if mapped in self.sessions and not self.sessions[mapped].lazy:
+                return mapped
+        if (self._last_session_id in self.sessions
+                and not self.sessions[self._last_session_id].lazy
+                and self.sessions[self._last_session_id].turn is not None):
             return self._last_session_id
         for acp_id, st in self.sessions.items():
-            if st.turn is not None:
+            if not st.lazy and st.turn is not None:
                 return acp_id
-        if self._last_session_id in self.sessions:
+        if self._last_session_id in self.sessions and not self.sessions[self._last_session_id].lazy:
             return self._last_session_id
         if MAIN_SESSION_ID in self.sessions:
             return MAIN_SESSION_ID
-        if self.sessions:
-            return next(iter(self.sessions))
+        for acp_id, st in self.sessions.items():
+            if not st.lazy:
+                return acp_id
         return None
 
     def _has_pending_approval(self, acp_id):
@@ -1966,7 +1987,7 @@ class Server:
             self._stream_switch_at = None
             target = self._desired_stream_session()
             if target is not None:
-                self._stream.watch(target)
+                self._stream.watch(target, self._resolve_gw_sid(target))
         if self.reconnect_at is not None:
             if not self.sessions:
                 self._sync_idle_drop()

@@ -51,6 +51,39 @@ def _rel_path(path):
     return "" if norm == "/" else norm.lstrip("/")
 
 
+def _parent_rel(rel):
+    parent = posixpath.dirname(rel)
+    return "" if parent == "." else parent
+
+
+def _patch_bytes(buf, offset, data):
+    end = offset + len(data)
+    if end > len(buf):
+        buf.extend(b"\x00" * (end - len(buf)))
+    buf[offset:end] = data
+
+
+def _resize_bytes(buf, length):
+    cur = len(buf)
+    if length < cur:
+        del buf[length:]
+    elif length > cur:
+        buf.extend(b"\x00" * (length - cur))
+
+
+class _OpenFile:
+    """Shared buffered state across all open writable handles for one path."""
+
+    def __init__(self, rel, buf=None, loaded=False, dirty=False):
+        self.rel = rel
+        self.buf = buf
+        self.loaded = loaded
+        self.dirty = dirty
+        self.unlinked = False
+        self.refs = 0
+        self.mtime_ns = int(time.time() * 1_000_000_000)
+
+
 def _unwrap(res):
     if isinstance(res, dict) and "result" in res:
         return res["result"]
@@ -141,6 +174,7 @@ class MuseFS(Operations):
         self._lock = threading.Lock()
         self._stat_cache = {}
         self._dir_cache = {}
+        self._open_files = {}
         self._handles = {}
         self._next_fh = 1
 
@@ -228,6 +262,18 @@ class MuseFS(Operations):
         if not self._writable:
             raise FuseOSError(errno.EROFS)
 
+    def _reg_stat(self, size, mtime_ns):
+        return {
+            "st_mode": stat.S_IFREG | 0o644,
+            "st_nlink": 1,
+            "st_size": size,
+            "st_atime": mtime_ns,
+            "st_mtime": mtime_ns,
+            "st_ctime": mtime_ns,
+            "st_uid": self._uid,
+            "st_gid": self._gid,
+        }
+
     def _invalidate_locked(self, path=None):
         if path is None:
             self._stat_cache.clear()
@@ -237,8 +283,7 @@ class MuseFS(Operations):
         self._stat_cache.pop(rel, None)
         self._dir_cache.pop(rel, None)
         if rel:
-            parent = posixpath.dirname(rel)
-            self._dir_cache.pop("" if parent == "." else parent, None)
+            self._dir_cache.pop(_parent_rel(rel), None)
 
     def _invalidate_tree_locked(self, rel):
         self._invalidate_locked(rel)
@@ -250,133 +295,117 @@ class MuseFS(Operations):
         for key in [k for k in self._dir_cache if k.startswith(prefix)]:
             self._dir_cache.pop(key, None)
 
-    def _find_handle_locked(self, rel, fh=None):
+    def _find_open_file_locked(self, rel, fh=None):
         if fh and fh in self._handles:
             return self._handles[fh]
-        for h in self._handles.values():
-            if h["rel"] == rel and not h["unlinked"] and h["loaded"]:
-                return h
+        if rel:
+            return self._open_files.get(rel)
         return None
 
     def _alloc_handle_locked(self, rel, buf=None, loaded=False, dirty=False):
+        of = self._open_files.get(rel)
+        if of is None:
+            of = _OpenFile(rel, buf=buf, loaded=loaded, dirty=dirty)
+            self._open_files[rel] = of
+        elif loaded and buf is not None:
+            of.buf = buf
+            of.loaded = True
+            of.dirty = of.dirty or dirty
+            of.mtime_ns = int(time.time() * 1_000_000_000)
+        of.refs += 1
         fh = self._next_fh
         self._next_fh += 1
-        self._handles[fh] = {
-            "rel": rel,
-            "buf": buf,
-            "loaded": loaded,
-            "dirty": dirty,
-            "unlinked": False,
-            "mtime_ns": int(time.time() * 1_000_000_000),
-        }
+        self._handles[fh] = of
         return fh
 
-    def _read_remote_range_locked(self, rel, size, offset):
-        chunks = []
-        total = 0
-        cur_offset = offset
-        while total < size:
-            remaining = size - total
-            try:
-                data = self._call_locked("fs.read", {"path": rel, "offset": cur_offset, "len": remaining})
-            except GatewayError:
-                raise FuseOSError(errno.ENOENT) from None
-            b64 = data.get("data_base64") if isinstance(data, dict) else None
-            chunk = base64.b64decode(b64) if b64 else b""
-            if not chunk:
-                break
-            piece = chunk[:remaining]
-            chunks.append(piece)
-            total += len(piece)
-            cur_offset += len(piece)
-            if data.get("eof"):
-                break
-        return b"".join(chunks)
-
-    def _read_all_locked(self, rel):
+    def _read_remote_locked(self, rel, offset=0, size=None):
         out = bytearray()
-        cur_offset = 0
-        while True:
+        cur_offset = offset
+        while size is None or len(out) < size:
+            req_len = 65536 if size is None else (size - len(out))
             try:
-                data = self._call_locked("fs.read", {"path": rel, "offset": cur_offset, "len": 65536})
+                data = self._call_locked("fs.read", {"path": rel, "offset": cur_offset, "len": req_len})
             except GatewayError:
                 raise FuseOSError(errno.ENOENT) from None
             b64 = data.get("data_base64") if isinstance(data, dict) else None
             chunk = base64.b64decode(b64) if b64 else b""
             if not chunk:
                 break
-            out.extend(chunk)
-            cur_offset += len(chunk)
+            piece = chunk if size is None else chunk[:req_len]
+            out.extend(piece)
+            cur_offset += len(piece)
             if data.get("eof"):
                 break
         return out
 
-    def _load_handle_locked(self, h):
-        if not h["loaded"]:
-            h["buf"] = self._read_all_locked(h["rel"])
-            h["loaded"] = True
+    def _load_open_file_locked(self, of):
+        if not of.loaded:
+            of.buf = self._read_remote_locked(of.rel)
+            of.loaded = True
 
     def _write_bytes_locked(self, rel, data):
-        if not data:
-            try:
-                self._call_locked("fs.write", {
-                    "path": rel,
-                    "overwrite": True,
-                    "append": False,
-                    "create_parent": False,
-                    "data_base64": "",
-                }, retry=False)
-            except GatewayError as e:
-                raise FuseOSError(_gateway_error_to_errno(e)) from None
-        else:
-            for off in range(0, len(data), _WRITE_CHUNK_BYTES):
-                chunk = data[off:off + _WRITE_CHUNK_BYTES]
+        chunks = [b""] if not data else [
+            data[off:off + _WRITE_CHUNK_BYTES] for off in range(0, len(data), _WRITE_CHUNK_BYTES)
+        ]
+        wrote_any = False
+        try:
+            for idx, chunk in enumerate(chunks):
                 try:
                     self._call_locked("fs.write", {
                         "path": rel,
                         "overwrite": True,
-                        "append": off > 0,
+                        "append": idx > 0,
                         "create_parent": False,
                         "data_base64": base64.b64encode(chunk).decode("ascii"),
                     }, retry=False)
                 except GatewayError as e:
                     raise FuseOSError(_gateway_error_to_errno(e)) from None
+                wrote_any = True
+        except BaseException:
+            if wrote_any:
+                self._invalidate_locked(rel)
+            raise
         self._invalidate_locked(rel)
         mtime_ns = int(time.time() * 1_000_000_000)
         self._stat_cache[rel] = (
             self._clock() + self._cache_ttl,
-            {
-                "st_mode": stat.S_IFREG | 0o644,
-                "st_nlink": 1,
-                "st_size": len(data),
-                "st_atime": mtime_ns,
-                "st_mtime": mtime_ns,
-                "st_ctime": mtime_ns,
-                "st_uid": self._uid,
-                "st_gid": self._gid,
-            },
+            self._reg_stat(len(data), mtime_ns),
         )
 
-    def _flush_handle_locked(self, h):
-        if h["dirty"] and not h["unlinked"]:
-            self._write_bytes_locked(h["rel"], bytes(h["buf"]))
-            h["dirty"] = False
+    def _flush_open_file_locked(self, of):
+        if of.dirty and not of.unlinked:
+            # Clear dirty before writing so a failed flush() isn't retried by kernel release().
+            of.dirty = False
+            self._write_bytes_locked(of.rel, bytes(of.buf))
+
+    def _require_writable_entry_locked(self, rel, expect_dir=None):
+        attrs = self._getattr_locked(rel)
+        is_dir = stat.S_ISDIR(attrs["st_mode"])
+        if expect_dir is True and not is_dir:
+            raise FuseOSError(errno.ENOTDIR)
+        if expect_dir is False and is_dir:
+            raise FuseOSError(errno.EISDIR)
+        if not (attrs["st_mode"] & stat.S_IWUSR):
+            raise FuseOSError(errno.EACCES)
+        return attrs
+
+    def _check_parent_writable_locked(self, rel):
+        parent = _parent_rel(rel)
+        if parent:
+            self._require_writable_entry_locked(parent, expect_dir=True)
 
     def _getattr_locked(self, rel, fh=None):
+        of = self._handles.get(fh) if fh else None
+        if of is not None:
+            if of.loaded:
+                return self._reg_stat(len(of.buf), of.mtime_ns)
+            if not rel:
+                rel = of.rel
         if not rel:
             return _stat_dict({}, is_dir=True, uid=self._uid, gid=self._gid, writable=self._writable)
-        h = self._find_handle_locked(rel, fh=fh)
-        if h is not None and h["loaded"]:
-            return {
-                "st_mode": stat.S_IFREG | 0o644,
-                "st_nlink": 1,
-                "st_size": len(h["buf"]),
-                "st_atime": h["mtime_ns"],
-                "st_mtime": h["mtime_ns"],
-                "st_ctime": h["mtime_ns"],
-                "st_uid": self._uid,
-                "st_gid": self._gid,
-            }
+        of = self._open_files.get(rel)
+        if of is not None and of.loaded:
+            return self._reg_stat(len(of.buf), of.mtime_ns)
         now = self._clock()
         cached = self._stat_cache.get(rel)
         if cached is not None and cached[0] > now:
@@ -393,7 +422,7 @@ class MuseFS(Operations):
         return dict(attrs)
 
     def getattr(self, path, fh=None):
-        rel = _rel_path(path)
+        rel = "" if path is None else _rel_path(path)
         with self._lock:
             return self._getattr_locked(rel, fh=fh)
 
@@ -430,14 +459,16 @@ class MuseFS(Operations):
             raise FuseOSError(errno.EINVAL)
         if size <= 0:
             return b""
-        rel = _rel_path(path)
-        if not rel:
-            raise FuseOSError(errno.EISDIR)
+        rel = "" if path is None else _rel_path(path)
         with self._lock:
-            h = self._find_handle_locked(rel, fh=fh)
-            if h is not None and h["loaded"]:
-                return bytes(h["buf"][offset:offset + size])
-            return self._read_remote_range_locked(rel, size, offset)
+            of = self._find_open_file_locked(rel, fh=fh)
+            if of is not None:
+                if of.loaded:
+                    return bytes(of.buf[offset:offset + size])
+                return bytes(self._read_remote_locked(of.rel, offset=offset, size=size))
+            if not rel:
+                raise FuseOSError(errno.EISDIR)
+            return bytes(self._read_remote_locked(rel, offset=offset, size=size))
 
     def invalidate(self, path=None):
         with self._lock:
@@ -466,6 +497,7 @@ class MuseFS(Operations):
         if not rel:
             raise FuseOSError(errno.EISDIR)
         with self._lock:
+            self._check_parent_writable_locked(rel)
             try:
                 self._call_locked("fs.write", {
                     "path": rel,
@@ -475,7 +507,10 @@ class MuseFS(Operations):
                     "data_base64": "",
                 }, retry=False)
             except GatewayError as e:
-                raise FuseOSError(_gateway_error_to_errno(e)) from None
+                code = _gateway_error_to_errno(e)
+                if code == errno.EEXIST:
+                    self._invalidate_locked(rel)
+                raise FuseOSError(code) from None
             self._invalidate_locked(rel)
             return self._alloc_handle_locked(rel, buf=bytearray(), loaded=True, dirty=False)
 
@@ -483,73 +518,58 @@ class MuseFS(Operations):
         self._require_writable()
         if offset < 0:
             raise FuseOSError(errno.EINVAL)
-        rel = _rel_path(path)
-        if not rel:
-            raise FuseOSError(errno.EISDIR)
+        rel = "" if path is None else _rel_path(path)
         with self._lock:
-            h = self._handles.get(fh) if fh else None
-            if h is None:
-                attrs = self._getattr_locked(rel)
-                if stat.S_ISDIR(attrs["st_mode"]):
+            of = self._handles.get(fh) if fh else None
+            if of is None:
+                if not rel:
                     raise FuseOSError(errno.EISDIR)
-                if not (attrs["st_mode"] & stat.S_IWUSR):
-                    raise FuseOSError(errno.EACCES)
-                buf = self._read_all_locked(rel)
-                end = offset + len(data)
-                if end > len(buf):
-                    buf.extend(b"\x00" * (end - len(buf)))
-                buf[offset:end] = data
+                of = self._open_files.get(rel)
+                if of is not None:
+                    self._load_open_file_locked(of)
+                    _patch_bytes(of.buf, offset, data)
+                    of.dirty = True
+                    of.mtime_ns = int(time.time() * 1_000_000_000)
+                    self._flush_open_file_locked(of)
+                    return len(data)
+                self._require_writable_entry_locked(rel, expect_dir=False)
+                buf = self._read_remote_locked(rel)
+                _patch_bytes(buf, offset, data)
                 self._write_bytes_locked(rel, bytes(buf))
                 return len(data)
-            self._load_handle_locked(h)
-            buf = h["buf"]
-            end = offset + len(data)
-            if end > len(buf):
-                buf.extend(b"\x00" * (end - len(buf)))
-            buf[offset:end] = data
-            h["dirty"] = True
-            h["mtime_ns"] = int(time.time() * 1_000_000_000)
+            self._load_open_file_locked(of)
+            _patch_bytes(of.buf, offset, data)
+            of.dirty = True
+            of.mtime_ns = int(time.time() * 1_000_000_000)
             return len(data)
 
     def truncate(self, path, length, fh=None):
         self._require_writable()
         if length < 0:
             raise FuseOSError(errno.EINVAL)
-        rel = _rel_path(path)
-        if not rel:
-            raise FuseOSError(errno.EISDIR)
+        rel = "" if path is None else _rel_path(path)
         with self._lock:
-            h = self._handles.get(fh) if fh else self._find_handle_locked(rel)
-            if h is not None:
+            of = self._find_open_file_locked(rel, fh=fh)
+            if of is not None:
                 if length == 0:
-                    h["buf"] = bytearray()
-                    h["loaded"] = True
+                    of.buf = bytearray()
+                    of.loaded = True
                 else:
-                    self._load_handle_locked(h)
-                    cur = len(h["buf"])
-                    if length < cur:
-                        del h["buf"][length:]
-                    elif length > cur:
-                        h["buf"].extend(b"\x00" * (length - cur))
-                h["dirty"] = True
-                h["mtime_ns"] = int(time.time() * 1_000_000_000)
+                    self._load_open_file_locked(of)
+                    _resize_bytes(of.buf, length)
+                of.dirty = True
+                of.mtime_ns = int(time.time() * 1_000_000_000)
                 if not fh:
-                    self._flush_handle_locked(h)
+                    self._flush_open_file_locked(of)
                 return 0
-            attrs = self._getattr_locked(rel)
-            if stat.S_ISDIR(attrs["st_mode"]):
+            if not rel:
                 raise FuseOSError(errno.EISDIR)
-            if not (attrs["st_mode"] & stat.S_IWUSR):
-                raise FuseOSError(errno.EACCES)
+            self._require_writable_entry_locked(rel, expect_dir=False)
             if length == 0:
                 buf = b""
             else:
-                buf_ba = self._read_all_locked(rel)
-                cur = len(buf_ba)
-                if length < cur:
-                    del buf_ba[length:]
-                elif length > cur:
-                    buf_ba.extend(b"\x00" * (length - cur))
+                buf_ba = self._read_remote_locked(rel)
+                _resize_bytes(buf_ba, length)
                 buf = bytes(buf_ba)
             self._write_bytes_locked(rel, buf)
             return 0
@@ -558,9 +578,9 @@ class MuseFS(Operations):
         if not fh:
             return 0
         with self._lock:
-            h = self._handles.get(fh)
-            if h is not None:
-                self._flush_handle_locked(h)
+            of = self._handles.get(fh)
+            if of is not None:
+                self._flush_open_file_locked(of)
         return 0
 
     def fsync(self, path, datasync, fh):
@@ -570,13 +590,16 @@ class MuseFS(Operations):
         if not fh:
             return 0
         with self._lock:
-            h = self._handles.get(fh)
-            if h is None:
+            of = self._handles.pop(fh, None)
+            if of is None:
                 return 0
+            of.refs -= 1
             try:
-                self._flush_handle_locked(h)
+                if of.refs <= 0:
+                    self._flush_open_file_locked(of)
             finally:
-                self._handles.pop(fh, None)
+                if of.refs <= 0 and self._open_files.get(of.rel) is of:
+                    self._open_files.pop(of.rel, None)
         return 0
 
     def access(self, path, amode):
@@ -601,6 +624,7 @@ class MuseFS(Operations):
         if not rel:
             raise FuseOSError(errno.EEXIST)
         with self._lock:
+            self._check_parent_writable_locked(rel)
             try:
                 res = self._call_locked("fs.mkdir", {"path": rel, "recursive": False}, retry=False)
             except GatewayError as e:
@@ -618,19 +642,16 @@ class MuseFS(Operations):
         if not rel:
             raise FuseOSError(errno.EISDIR)
         with self._lock:
-            attrs = self._getattr_locked(rel)
-            if stat.S_ISDIR(attrs["st_mode"]):
-                raise FuseOSError(errno.EISDIR)
-            if not (attrs["st_mode"] & stat.S_IWUSR):
-                raise FuseOSError(errno.EACCES)
+            self._check_parent_writable_locked(rel)
+            self._require_writable_entry_locked(rel, expect_dir=False)
             try:
                 self._call_locked("fs.delete", {"path": rel, "recursive": False}, retry=False)
             except GatewayError as e:
                 raise FuseOSError(_gateway_error_to_errno(e)) from None
-            for h in self._handles.values():
-                if h["rel"] == rel:
-                    h["unlinked"] = True
-                    h["dirty"] = False
+            of = self._open_files.pop(rel, None)
+            if of is not None:
+                of.unlinked = True
+                of.dirty = False
             self._invalidate_locked(rel)
         return 0
 
@@ -640,11 +661,8 @@ class MuseFS(Operations):
         if not rel:
             raise FuseOSError(errno.EBUSY)
         with self._lock:
-            attrs = self._getattr_locked(rel)
-            if not stat.S_ISDIR(attrs["st_mode"]):
-                raise FuseOSError(errno.ENOTDIR)
-            if not (attrs["st_mode"] & stat.S_IWUSR):
-                raise FuseOSError(errno.EACCES)
+            self._check_parent_writable_locked(rel)
+            self._require_writable_entry_locked(rel, expect_dir=True)
             try:
                 self._call_locked("fs.delete", {"path": rel, "recursive": False}, retry=False)
             except GatewayError as e:
@@ -662,13 +680,15 @@ class MuseFS(Operations):
             if src == dst:
                 self._getattr_locked(src)
                 return 0
-            for h in self._handles.values():
-                if h["rel"] == src and not h["unlinked"]:
-                    self._flush_handle_locked(h)
-            src_attrs = self._getattr_locked(src)
-            if not (src_attrs["st_mode"] & stat.S_IWUSR):
-                raise FuseOSError(errno.EACCES)
+            self._check_parent_writable_locked(src)
+            self._check_parent_writable_locked(dst)
+            of_src = self._open_files.get(src)
+            if of_src is not None:
+                self._flush_open_file_locked(of_src)
+            src_attrs = self._require_writable_entry_locked(src)
             src_is_dir = stat.S_ISDIR(src_attrs["st_mode"])
+            if src_is_dir and dst.startswith(src + "/"):
+                raise FuseOSError(errno.EINVAL)
             try:
                 dst_attrs = self._getattr_locked(dst)
             except FuseOSError as e:
@@ -692,44 +712,46 @@ class MuseFS(Operations):
                 }, retry=False)
             except GatewayError as e:
                 raise FuseOSError(_gateway_error_to_errno(e)) from None
-            src_prefix = src + "/"
-            for h in self._handles.values():
-                if h["rel"] == dst:
-                    h["unlinked"] = True
-                    h["dirty"] = False
-                elif h["rel"] == src:
-                    h["rel"] = dst
-                elif src_is_dir and h["rel"].startswith(src_prefix):
-                    h["rel"] = dst + "/" + h["rel"][len(src_prefix):]
+            victim = self._open_files.pop(dst, None)
+            if victim is not None:
+                victim.unlinked = True
+                victim.dirty = False
+            if of_src is not None:
+                self._open_files.pop(src, None)
+                of_src.rel = dst
+                self._open_files[dst] = of_src
+            if src_is_dir:
+                src_prefix = src + "/"
+                for key in [k for k in self._open_files if k.startswith(src_prefix)]:
+                    child = self._open_files.pop(key)
+                    new_key = dst + "/" + key[len(src_prefix):]
+                    child.rel = new_key
+                    self._open_files[new_key] = child
             self._invalidate_tree_locked(src)
             self._invalidate_tree_locked(dst)
         return 0
 
+    # Muse VM fs.* exposes no metadata-mutation routes; accept no-ops on writable
+    # entries so touch, cp -p, rsync, and editors do not fail after writing.
     def utimens(self, path, times=None):
         self._require_writable()
         rel = _rel_path(path)
         with self._lock:
-            attrs = self._getattr_locked(rel)
-            if not (attrs["st_mode"] & stat.S_IWUSR):
-                raise FuseOSError(errno.EACCES)
+            self._require_writable_entry_locked(rel)
         return 0
 
     def chmod(self, path, mode):
         self._require_writable()
         rel = _rel_path(path)
         with self._lock:
-            attrs = self._getattr_locked(rel)
-            if not (attrs["st_mode"] & stat.S_IWUSR):
-                raise FuseOSError(errno.EACCES)
+            self._require_writable_entry_locked(rel)
         return 0
 
     def chown(self, path, uid, gid):
         self._require_writable()
         rel = _rel_path(path)
         with self._lock:
-            attrs = self._getattr_locked(rel)
-            if not (attrs["st_mode"] & stat.S_IWUSR):
-                raise FuseOSError(errno.EACCES)
+            self._require_writable_entry_locked(rel)
         if uid not in (-1, self._uid) or gid not in (-1, self._gid):
             raise FuseOSError(errno.EPERM)
         return 0
@@ -811,6 +833,18 @@ class DemoGateway:
             }
         raise GatewayError(404, f"not found: {rel}")
 
+    def _ensure_parent_dir(self, rel, create_parent):
+        parent = _parent_rel(rel)
+        if parent in self._read_only:
+            raise GatewayError(403, f"read-only path: {parent}")
+        if parent not in self._dirs:
+            if not create_parent:
+                raise GatewayError(404, "path not found")
+            cur = parent
+            while cur:
+                self._dirs.add(cur)
+                cur = _parent_rel(cur)
+
     def call_json(self, method, path_params=None, body=None, query=None, timeout=None):
         body = body or {}
         if method == "fs.list":
@@ -857,16 +891,7 @@ class DemoGateway:
                 raise GatewayError(400, "path is a directory")
             overwrite = bool(body.get("overwrite"))
             append = bool(body.get("append"))
-            create_parent = bool(body.get("create_parent"))
-            parent = posixpath.dirname(rel)
-            parent = "" if parent == "." else parent
-            if parent not in self._dirs:
-                if not create_parent:
-                    raise GatewayError(404, "path not found")
-                cur = parent
-                while cur and cur != ".":
-                    self._dirs.add(cur)
-                    cur = posixpath.dirname(cur)
+            self._ensure_parent_dir(rel, bool(body.get("create_parent")))
             if rel in self._files and not overwrite and not append:
                 raise GatewayError(409, "path already exists")
             if "data_base64" in body and body["data_base64"] is not None:
@@ -882,26 +907,19 @@ class DemoGateway:
             return {"path": "/" + rel, "bytes_written": len(raw), "append": append}
         if method == "fs.mkdir":
             rel = _rel_path(body.get("path", ""))
-            recursive = bool(body.get("recursive"))
             if not rel or rel in self._dirs:
                 return {"path": "/" + rel if rel else "/", "created": False}
             if rel in self._files:
                 raise GatewayError(400, "path is not a directory")
-            parent = posixpath.dirname(rel)
-            parent = "" if parent == "." else parent
-            if parent not in self._dirs:
-                if not recursive:
-                    raise GatewayError(404, "path not found")
-                cur = parent
-                while cur and cur != ".":
-                    self._dirs.add(cur)
-                    cur = posixpath.dirname(cur)
+            if rel in self._read_only:
+                raise GatewayError(403, f"read-only path: {rel}")
+            self._ensure_parent_dir(rel, bool(body.get("recursive")))
             self._dirs.add(rel)
             return {"path": "/" + rel, "created": True}
         if method == "fs.delete":
             rel = _rel_path(body.get("path", ""))
             recursive = bool(body.get("recursive"))
-            if rel in self._read_only:
+            if rel in self._read_only or _parent_rel(rel) in self._read_only:
                 raise GatewayError(403, f"read-only path: {rel}")
             if rel in self._files:
                 self._files.pop(rel, None)
@@ -922,21 +940,14 @@ class DemoGateway:
         if method == "fs.rename":
             src = _rel_path(body.get("source", ""))
             dst = _rel_path(body.get("destination", ""))
-            create_parent = bool(body.get("create_parent"))
             overwrite = bool(body.get("overwrite"))
             if not src or (src not in self._files and src not in self._dirs):
                 raise GatewayError(404, "path not found")
-            if src in self._read_only or dst in self._read_only:
+            if src in self._read_only or dst in self._read_only or _parent_rel(src) in self._read_only:
                 raise GatewayError(403, "read-only path")
-            parent = posixpath.dirname(dst)
-            parent = "" if parent == "." else parent
-            if parent not in self._dirs:
-                if not create_parent:
-                    raise GatewayError(404, "path not found")
-                cur = parent
-                while cur and cur != ".":
-                    self._dirs.add(cur)
-                    cur = posixpath.dirname(cur)
+            if src in self._dirs and dst.startswith(src + "/"):
+                raise GatewayError(400, "cannot move directory into itself")
+            self._ensure_parent_dir(dst, bool(body.get("create_parent")))
             dst_exists = dst in self._files or dst in self._dirs
             if dst_exists and not overwrite:
                 raise GatewayError(409, "destination already exists")

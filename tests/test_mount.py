@@ -778,6 +778,94 @@ class MuseFSWritableTest(unittest.TestCase):
         self.assertEqual(ctx.exception.errno, errno.EIO)
         self.assertEqual(attempts, ["fs.mkdir"])
 
+    def test_review_fixes_multi_handle_path_none_parent_ro_chunk_fail_and_rename_self(self):
+        # 1. Shared buffer across multiple writable handles + path-based truncate
+        gw = mount.DemoGateway(
+            files={"shared.txt": b"0123456789", "ro_dir/item.txt": b"in", "file.txt": b"f"},
+            read_only_paths={"ro_dir"},
+        )
+        fs = mount.MuseFS(gw=gw, cache_ttl=5.0, clock=FakeClock(), uid=1000, gid=1000, writable=True)
+
+        fh1 = fs.open("/shared.txt", os.O_RDWR)
+        fh2 = fs.open("/shared.txt", os.O_RDWR)
+        fs.write("/shared.txt", b"AA", 0, fh1)
+        # fh2 immediately sees fh1's write and writes cleanly without clobbering fh1
+        self.assertEqual(fs.read("/shared.txt", 10, 0, fh2), b"AA23456789")
+        fs.write("/shared.txt", b"BB", 8, fh2)
+        fs.flush("/shared.txt", fh1)
+        fs.release("/shared.txt", fh1)
+        fs.truncate("/shared.txt", 6)
+        fs.release("/shared.txt", fh2)
+        self.assertEqual(fs.read("/shared.txt", 20, 0, 0), b"AA2345")
+
+        # 2. FUSE3 path=None on open-unlinked handles
+        fh3 = fs.create("/ghost.txt", 0o644)
+        fs.write("/ghost.txt", b"spooky", 0, fh3)
+        fs.unlink("/ghost.txt")
+        self.assertEqual(fs.getattr(None, fh3)["st_size"], 6)
+        self.assertEqual(fs.read(None, 10, 0, fh3), b"spooky")
+        self.assertEqual(fs.write(None, b"!", 6, fh3), 1)
+        self.assertEqual(fs.read(None, 10, 0, fh3), b"spooky!")
+        fs.release(None, fh3)
+
+        # 3. Parent read_only directory enforcement + mkdir under file -> ENOTDIR + rename into self -> EINVAL
+        for op in (
+            lambda: fs.create("/ro_dir/new.txt", 0o644),
+            lambda: fs.mkdir("/ro_dir/sub", 0o755),
+            lambda: fs.unlink("/ro_dir/item.txt"),
+            lambda: fs.rename("/file.txt", "/ro_dir/moved.txt"),
+            lambda: fs.rename("/ro_dir/item.txt", "/moved.txt"),
+        ):
+            with self.assertRaises(mount.FuseOSError) as ctx:
+                op()
+            self.assertEqual(ctx.exception.errno, errno.EACCES)
+
+        with self.assertRaises(mount.FuseOSError) as ctx:
+            fs.mkdir("/file.txt/child", 0o755)
+        self.assertEqual(ctx.exception.errno, errno.ENOTDIR)
+
+        fs.mkdir("/dirA", 0o755)
+        with self.assertRaises(mount.FuseOSError) as ctx:
+            fs.rename("/dirA", "/dirA/child")
+        self.assertEqual(ctx.exception.errno, errno.EINVAL)
+
+        # 4. create() invalidates stale negative cache on remote 409 already_exists
+        with self.assertRaises(mount.FuseOSError):
+            fs.getattr("/raced.txt")  # populates negative cache
+        gw._files["raced.txt"] = b"remote"
+        with self.assertRaises(mount.FuseOSError) as ctx:
+            fs.create("/raced.txt", 0o644)
+        self.assertEqual(ctx.exception.errno, errno.EEXIST)
+        self.assertEqual(fs.getattr("/raced.txt")["st_size"], 6)
+
+        # 5. Mid-chunk failure invalidates cache and release() does NOT retry failed flush()
+        write_calls = []
+        gw2 = mount.DemoGateway(files={"chunked.bin": b"old"})
+        real_call = gw2.call_json
+
+        def fail_chunk2(method, path_params=None, body=None, query=None, timeout=None):
+            if method == "fs.write":
+                write_calls.append(body.get("append"))
+                if len(write_calls) == 2:
+                    raise GatewayError(503, "dropped on chunk 2")
+            return real_call(method, path_params, body, query, timeout)
+
+        gw2.call_json = fail_chunk2
+        fs2 = mount.MuseFS(
+            gw_factory=lambda: gw2, cache_ttl=60.0, clock=FakeClock(), uid=1000, gid=1000, writable=True
+        )
+        self.assertEqual(fs2.getattr("/chunked.bin")["st_size"], 3)  # warm cache
+        fhc = fs2.open("/chunked.bin", os.O_WRONLY | os.O_TRUNC)
+        fs2.write("/chunked.bin", b"x" * 40000, 0, fhc)
+        with self.assertRaises(mount.FuseOSError) as ctx:
+            fs2.flush("/chunked.bin", fhc)
+        self.assertEqual(ctx.exception.errno, errno.EIO)
+        # Immediate kernel release() must not retry the failed fs.write
+        fs2.release("/chunked.bin", fhc)
+        self.assertEqual(write_calls, [False, True])
+        # Stale cached size (3) was invalidated after chunk 0 overwrote remote to 32768
+        self.assertEqual(fs2.getattr("/chunked.bin")["st_size"], 32768)
+
 
 class LiveFuse3DemoMountTest(unittest.TestCase):
     @unittest.skipUnless(

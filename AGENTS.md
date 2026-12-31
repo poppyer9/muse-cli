@@ -203,9 +203,10 @@ change:
   cookie values, and never keep a copy of a browser's cookie database around.
 - `.gitignore` covers `cookies.txt`, `agent-cookies.json`, `config.json`, `tokens.json`, and
   `*.har`. HAR captures hold live credentials, so never commit one.
-- Commands that write (`send`, `feed-react`, `idea-exec`, session ops, `raw`
-  POSTs) act as the user inside their agent. Do not run them against a real
-  account to try things out unless the user asked, and never loop them.
+- Commands that write (`send`, `feed-react`, `idea-exec`, session ops,
+  `mount --rw`, `raw` POSTs) act as the user inside their agent. Do not run
+  them against a real account to try things out unless the user asked, and
+  never loop them.
 
 ## Troubleshooting
 

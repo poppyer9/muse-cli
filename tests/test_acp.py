@@ -329,6 +329,107 @@ class SessionLifecycleTest(unittest.TestCase):
             self.assertNotIn(sid1, saved)
             self.assertEqual(saved[sid2], "/repo/tests")
 
+    def test_session_load_claims_and_moves_cwd(self):
+        with tempfile.TemporaryDirectory(dir=os.getcwd()) as tmp:
+            cwd_file = str(Path(tmp) / "acp-cwds.json")
+            gw = FakeGW()
+            gw.sessions = [
+                {"session_id": "main-uuid", "title": "Main", "is_primary": True,
+                 "is_thread": False, "updated_at_ms": 1700000001000},
+                {"session_id": "web-1", "title": "Phone chat", "is_thread": True,
+                 "updated_at_ms": 1700000002000},
+            ]
+            gw.events["web-1"] = [
+                {"seq": 1, "role": "user", "text": "hello"},
+                {"seq": 2, "role": "assistant", "text": "hi"},
+            ]
+            writer = FakeWriter()
+            srv = acp.Server(
+                writer.send,
+                clock=Clock(),
+                connect=lambda cfg: gw,
+                cfg={"node_id": "test-node", "cookies_file": ""},
+                cwd_file=cwd_file,
+                alias_file=None,
+            )
+
+            # Unbound non-ACP session is hidden from cwd-filtered list.
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "session/list",
+                "params": {"cwd": "/repo/a"},
+            }))
+            self.assertEqual(writer.by_id(1)[0]["result"]["sessions"], [])
+
+            # session/load with cwd claims the unbound session for /repo/a.
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 2, "method": "session/load",
+                "params": {"sessionId": "web-1", "cwd": "/repo/a/"},
+            }))
+            self.assertIn("result", writer.by_id(2)[0])
+            self.assertEqual(json.loads(Path(cwd_file).read_text(encoding="utf-8")), {"web-1": "/repo/a"})
+
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 3, "method": "session/list",
+                "params": {"cwd": "/repo/a"},
+            }))
+            self.assertEqual(
+                [(s["sessionId"], s["cwd"]) for s in writer.by_id(3)[0]["result"]["sessions"]],
+                [("web-1", "/repo/a")],
+            )
+
+            # Re-loading with a new cwd (/cd move) moves the persisted binding to /repo/b.
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 4, "method": "session/load",
+                "params": {"sessionId": "web-1", "cwd": "/repo/b"},
+            }))
+            self.assertIn("result", writer.by_id(4)[0])
+            self.assertEqual(json.loads(Path(cwd_file).read_text(encoding="utf-8")), {"web-1": "/repo/b"})
+
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 5, "method": "session/list",
+                "params": {"cwd": "/repo/a"},
+            }))
+            self.assertEqual(writer.by_id(5)[0]["result"]["sessions"], [])
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 6, "method": "session/list",
+                "params": {"cwd": "/repo/b"},
+            }))
+            self.assertEqual(
+                [(s["sessionId"], s["cwd"]) for s in writer.by_id(6)[0]["result"]["sessions"]],
+                [("web-1", "/repo/b")],
+            )
+
+            # Lazy session/new followed by session/load with a new cwd updates the binding.
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 7, "method": "session/new",
+                "params": {"cwd": "/repo/a"},
+            }))
+            lazy_sid = writer.by_id(7)[0]["result"]["sessionId"]
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 8, "method": "session/load",
+                "params": {"sessionId": lazy_sid, "cwd": "/repo/c"},
+            }))
+            self.assertIn("result", writer.by_id(8)[0])
+            self.assertEqual(json.loads(Path(cwd_file).read_text(encoding="utf-8"))[lazy_sid], "/repo/c")
+
+            # Failed session/load does not overwrite existing cwd mapping.
+            gw.fail = GatewayError(404, "not found")
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 9, "method": "session/load",
+                "params": {"sessionId": "web-1", "cwd": "/repo/bad"},
+            }))
+            gw.fail = None
+            self.assertIn("error", writer.by_id(9)[0])
+            self.assertEqual(json.loads(Path(cwd_file).read_text(encoding="utf-8"))["web-1"], "/repo/b")
+
+            # Invalid cwd values in session/load fail with -32602.
+            for rid, bad_cwd in ((10, "relative/path"), (11, ""), (12, 123)):
+                srv.handle_line(json.dumps({
+                    "jsonrpc": "2.0", "id": rid, "method": "session/load",
+                    "params": {"sessionId": "web-1", "cwd": bad_cwd},
+                }))
+                self.assertEqual(writer.by_id(rid)[0]["error"]["code"], acp.INVALID_PARAMS)
+
     def test_two_servers_preserve_cwds_and_aliases_across_windows(self):
         with tempfile.TemporaryDirectory(dir=os.getcwd()) as tmp:
             cwd_file = str(Path(tmp) / "acp-cwds.json")

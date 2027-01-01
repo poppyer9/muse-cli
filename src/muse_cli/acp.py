@@ -215,10 +215,11 @@ def _sorted_history_events(by_seq, no_seq):
 
 
 class _PendingLoad:
-    def __init__(self, rpc_id, acp_id, gw_sid):
+    def __init__(self, rpc_id, acp_id, gw_sid, cwd=None):
         self.rpc_id = rpc_id
         self.acp_id = acp_id
         self.gw_sid = gw_sid
+        self.cwd = cwd
         self.by_seq = {}
         self.no_seq = {}
         self.before_seq = None
@@ -1647,6 +1648,8 @@ class Server:
         else:
             st.next_poll = now + self.idle_poll
         self.sessions[acp_id] = st
+        if load.cwd is not None:
+            self._set_cwd(acp_id, load.cwd)
         self._last_session_id = acp_id
         self._sync_idle_drop()
         self._request_stream_sync(immediate=False)
@@ -1662,15 +1665,18 @@ class Server:
 
     def h_session_load(self, params, rpc_id):
         acp_id = _req_str(params, "sessionId")
+        cwd = _opt_abs_cwd(params)
         self._cancel_load(acp_id)
         old = self.sessions.get(acp_id)
         if old is not None and old.lazy:
+            if cwd is not None:
+                self._set_cwd(acp_id, cwd)
             self._last_session_id = acp_id
             return {"configOptions": STATIC_MODEL_OPTION}
         if self._alias_file:
             self._load_aliases(strict=True)
         gw_sid = self._resolve_gw_sid(acp_id)
-        load = _PendingLoad(rpc_id, acp_id, gw_sid)
+        load = _PendingLoad(rpc_id, acp_id, gw_sid, cwd=cwd)
         try:
             done = self._step_load(load)
         except GatewayError as e:

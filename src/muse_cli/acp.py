@@ -45,6 +45,7 @@ INTERNAL_ERROR = -32603
 AUTH_ERROR = -32001
 GATEWAY_ERROR = -32002
 TIMEOUT_ERROR = -32003
+REQUEST_CANCELLED = -32800
 
 DEFAULT_SETTLE = 3.0
 MAX_SETTLE = 86400.0
@@ -195,6 +196,40 @@ def _update_json_map(path, mutate_fn, warn=False):
                 json.dumps(data, indent=2, sort_keys=True).encode("utf-8"),
             )
         return data
+
+
+class _PendingLoad:
+    def __init__(self, rpc_id, acp_id, gw_sid):
+        self.rpc_id = rpc_id
+        self.acp_id = acp_id
+        self.gw_sid = gw_sid
+        self.by_seq = {}
+        self.no_seq = {}
+        self.before_seq = None
+        self.pages = 0
+
+    def sorted_events(self):
+        return sorted(
+            [*self.by_seq.values(), *self.no_seq.values()],
+            key=lambda e: bridge._num(e.get("seq")) or 0,
+        )
+
+
+def _merge_history_page(page, by_seq, no_seq):
+    seqs = []
+    for ev in page:
+        if not isinstance(ev, dict):
+            continue
+        seq = bridge._num(ev.get("seq"))
+        if seq is not None and seq > 0:
+            # Keep the newest snapshot when overlapping pages share a seq.
+            by_seq.setdefault(seq, ev)
+            seqs.append(seq)
+        else:
+            mid = ev.get("message_id")
+            key = mid if isinstance(mid, str) and mid else json.dumps(ev, sort_keys=True)
+            no_seq.setdefault(key, ev)
+    return seqs
 
 
 class _InFlightTurn:
@@ -665,6 +700,7 @@ class Server:
         self._resolved_approvals = {}
         self._prompted_choices = set()
         self._last_session_id = None
+        self._loads = {}
         self.sessions = {}
         self.titles = {MAIN_SESSION_ID: "main chat"}
         self._cwds = self._load_cwds()
@@ -717,7 +753,7 @@ class Server:
             self._schedule_reconnect()
 
     def _sync_idle_drop(self):
-        if self.sessions:
+        if self.sessions or self._loads:
             self._idle_drop_at = None
             return
         self._clear_reconnect()
@@ -748,6 +784,7 @@ class Server:
                     raise
 
     def close(self):
+        self._loads.clear()
         if self._stream is not None:
             self._stream.close()
         self.drop_gw()
@@ -1078,6 +1115,7 @@ class Server:
             self.drop_gw()
             self._clear_reconnect()
             self._fail_all_turns(exc, schedule_reconnect=False)
+            self._fail_all_loads(exc)
             self.error(rpc_id, AUTH_ERROR, f"auth error: {exc} (run `muse-cli auth export`)")
             return
         if isinstance(exc, GatewayError):
@@ -1104,6 +1142,7 @@ class Server:
             return
         self.drop_gw()
         self._fail_all_turns(exc, schedule_reconnect=False)
+        self._fail_all_loads(exc)
         self.error(rpc_id, INTERNAL_ERROR, f"{type(exc).__name__}: {exc}")
 
     def handle_line(self, raw):
@@ -1323,19 +1362,7 @@ class Server:
                 if has_more and warn_id is not None:
                     print(f"warning: poll backfill ({warn_id}) stalled on empty page (floor {warn_floor})", file=sys.stderr)
                 break
-            seqs = []
-            for ev in page:
-                if not isinstance(ev, dict):
-                    continue
-                seq = bridge._num(ev.get("seq"))
-                if seq is not None and seq > 0:
-                    # Keep the newest snapshot when overlapping pages share a seq.
-                    by_seq.setdefault(seq, ev)
-                    seqs.append(seq)
-                else:
-                    mid = ev.get("message_id")
-                    key = mid if isinstance(mid, str) and mid else json.dumps(ev, sort_keys=True)
-                    no_seq.setdefault(key, ev)
+            seqs = _merge_history_page(page, by_seq, no_seq)
             if not has_more:
                 break
             if not seqs:
@@ -1357,8 +1384,73 @@ class Server:
             before_seq = oldest
         return sorted([*by_seq.values(), *no_seq.values()], key=lambda e: bridge._num(e.get("seq")) or 0)
 
-    def _full_history(self, gw_sid):
-        return self._fetch_history(gw_sid, HISTORY_LIMIT)
+    def _step_load(self, load):
+        page, has_more = self._call_retry(
+            lambda gw, _b=load.before_seq: self._history_page(load.gw_sid, HISTORY_LIMIT, gw=gw, before_seq=_b)
+        )
+        load.pages += 1
+        seqs = _merge_history_page(page, load.by_seq, load.no_seq)
+        if not has_more:
+            return True
+        if not page or not seqs:
+            raise GatewayError(-1, "history pagination stalled with more events remaining")
+        oldest = min(seqs)
+        if load.before_seq is not None and oldest >= load.before_seq:
+            raise GatewayError(-1, "history pagination stalled with more events remaining")
+        if load.pages >= MAX_HISTORY_PAGES:
+            raise GatewayError(-1, f"history exceeds safety limit of {MAX_HISTORY_PAGES} pages")
+        load.before_seq = oldest
+        return False
+
+    def _cancel_load(self, acp_id):
+        load = self._loads.pop(acp_id, None)
+        if load is None:
+            return False
+        self._sync_idle_drop()
+        if load.rpc_id is not None:
+            self.error(load.rpc_id, REQUEST_CANCELLED, "session/load cancelled")
+        return True
+
+    def _fail_all_loads(self, exc):
+        if not self._loads:
+            return False
+        loads = list(self._loads.values())
+        self._loads.clear()
+        self._sync_idle_drop()
+        for load in loads:
+            if load.rpc_id is not None:
+                self._error_response(load.rpc_id, exc, schedule_reconnect=False)
+        return True
+
+    def _advance_load(self, acp_id):
+        load = self._loads.get(acp_id)
+        if load is None:
+            return
+        try:
+            done = self._step_load(load)
+        except AuthError as e:
+            self._handle_auth_error(e, self.sessions.get(acp_id))
+            return
+        except GatewayError as e:
+            self._loads.pop(acp_id, None)
+            self._sync_idle_drop()
+            if load.gw_sid and chat.is_not_found(e) and acp_id in self._aliases:
+                self._drop_alias(acp_id)
+            if load.rpc_id is not None:
+                self._error_response(load.rpc_id, e)
+            return
+        except Exception as e:
+            self._loads.pop(acp_id, None)
+            self._sync_idle_drop()
+            if load.rpc_id is not None:
+                self._error_response(load.rpc_id, e)
+            return
+        if done:
+            self._loads.pop(acp_id, None)
+            self._sync_idle_drop()
+            result = self._finalize_load(load)
+            if load.rpc_id is not None:
+                self.reply(load.rpc_id, result)
 
     def _msg_id(self, m):
         return m.get("id") or f"{m['role']}-{m.get('seq') or 0}"
@@ -1399,12 +1491,13 @@ class Server:
         st_had_turn = st is not None and st.turn is not None
         idle_st = next((s for s in self.sessions.values() if s.turn is None), None)
         self._fail_all_turns(exc, schedule_reconnect=False)
+        had_load = self._fail_all_loads(exc)
         if st is not None:
-            if not st_had_turn:
+            if not st_had_turn and not had_load:
                 self._emit_auth_error(st, exc)
-        elif idle_st is not None:
+        elif idle_st is not None and not had_load:
             self._emit_auth_error(idle_st, exc)
-        elif not self.sessions:
+        elif not self.sessions and not had_load:
             self._emit_auth_error(None, exc)
 
     def _chat_stream_body(self, gw_sid, text):
@@ -1454,6 +1547,7 @@ class Server:
                 st.turn.extend_deadline(now + self.settle)
 
     def _forget_session(self, acp_id, stop_reason=None, exc=None, is_lazy=False, gw_sid=None):
+        self._cancel_load(acp_id)
         if not is_lazy:
             self._drop_alias(acp_id)
             self._finish_turn(self.sessions.pop(acp_id, None), stop_reason=stop_reason, exc=exc)
@@ -1486,21 +1580,11 @@ class Server:
             if entry.get("session_id") == acp_id:
                 self._pending_client_reqs.pop(req_id, None)
 
-    def h_session_load(self, params, rpc_id):
-        acp_id = _req_str(params, "sessionId")
+    def _finalize_load(self, load):
+        acp_id = load.acp_id
+        gw_sid = load.gw_sid
+        events = load.sorted_events()
         old = self.sessions.get(acp_id)
-        if old is not None and old.lazy:
-            self._last_session_id = acp_id
-            return {"configOptions": STATIC_MODEL_OPTION}
-        if self._alias_file:
-            self._load_aliases()
-        gw_sid = self._resolve_gw_sid(acp_id)
-        try:
-            events = self._full_history(gw_sid)
-        except GatewayError as e:
-            if gw_sid and chat.is_not_found(e) and acp_id in self._aliases:
-                self._drop_alias(acp_id)
-            raise
         st = _SessionState(acp_id, gw_sid)
         st.prime(events)
         if old is not None:
@@ -1550,6 +1634,31 @@ class Server:
                 continue
             self._emit_chunk(acp_id, self._chunk_kind(m), self._msg_id(m), m["text"])
         return {"configOptions": STATIC_MODEL_OPTION}
+
+    def h_session_load(self, params, rpc_id):
+        acp_id = _req_str(params, "sessionId")
+        self._cancel_load(acp_id)
+        old = self.sessions.get(acp_id)
+        if old is not None and old.lazy:
+            self._last_session_id = acp_id
+            return {"configOptions": STATIC_MODEL_OPTION}
+        if self._alias_file:
+            self._load_aliases()
+        gw_sid = self._resolve_gw_sid(acp_id)
+        load = _PendingLoad(rpc_id, acp_id, gw_sid)
+        try:
+            done = self._step_load(load)
+        except GatewayError as e:
+            if gw_sid and chat.is_not_found(e) and acp_id in self._aliases:
+                self._drop_alias(acp_id)
+            raise
+        if done:
+            return self._finalize_load(load)
+        if rpc_id is None:
+            return _DEFERRED
+        self._loads[acp_id] = load
+        self._sync_idle_drop()
+        return _DEFERRED
 
     def h_session_delete(self, params, rpc_id):
         acp_id = _req_str(params, "sessionId")
@@ -1639,6 +1748,7 @@ class Server:
         acp_id = params.get("sessionId")
         if not isinstance(acp_id, str) or not acp_id:
             return None
+        self._cancel_load(acp_id)
         st = self.sessions.get(acp_id)
         self._clear_session_requests(acp_id)
         if st is None or st.lazy:
@@ -1771,7 +1881,8 @@ class Server:
             first = next(iter(self.sessions.values()), None)
             had_turn = any(s.turn is not None for s in self.sessions.values())
             self._fail_all_turns(e, schedule_reconnect=False)
-            if not had_turn:
+            had_load = self._fail_all_loads(e)
+            if not had_turn and not had_load:
                 self._emit_auth_error(first, e)
         except Exception as e:
             self.drop_gw()
@@ -2021,6 +2132,8 @@ class Server:
         times = [now + 1.0]
         if self.reconnect_at is not None:
             times.append(self.reconnect_at)
+        elif self._loads:
+            times.append(now)
         elif self._gw is not None:
             if self._idle_drop_at is not None:
                 times.append(self._idle_drop_at)
@@ -2069,12 +2182,23 @@ class Server:
                 self._reconnect()
                 now = self.clock()
         if self._gw is not None:
-            if not self.sessions:
+            if not self.sessions and not self._loads:
                 if self._idle_drop_at is not None and now >= self._idle_drop_at:
                     self.drop_gw()
                 return
             self._idle_drop_at = None
-            if now >= self._next_approvals:
+            for acp_id in list(self._loads):
+                if acp_id not in self._loads:
+                    continue
+                self._advance_load(acp_id)
+                if self._gw is None or self.reconnect_at is not None:
+                    break
+            now = self.clock()
+            if self._gw is None:
+                self._expire_turns(now)
+                self._expire_approvals()
+                return
+            if self.sessions and now >= self._next_approvals:
                 self._poll_approvals()
                 now = self.clock()
             for st in list(self.sessions.values()):
@@ -2120,7 +2244,8 @@ def serve(server, fd):
     server._set_wake(lambda: q.put(""))
     try:
         while True:
-            timeout = min(1.0, max(0.01, server.next_wake() - server.clock()))
+            wake_in = server.next_wake() - server.clock()
+            timeout = 0.0 if wake_in <= 0 else min(1.0, max(0.01, wake_in))
             try:
                 raw = q.get(timeout=timeout)
             except queue.Empty:

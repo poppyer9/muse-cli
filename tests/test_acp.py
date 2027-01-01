@@ -750,6 +750,9 @@ class SessionLoadTest(unittest.TestCase):
             "method": "session/load",
             "params": {"sessionId": "side-1", "cwd": "/x"},
         }))
+        # Multi-page load defers after page 1 and completes on tick().
+        self.assertEqual(writer.by_id(21), [])
+        srv.tick()
         self.assertEqual(writer.messages[-1]["id"], 21)
         chunks = [
             m["params"]["update"]["content"]["text"]
@@ -781,14 +784,77 @@ class SessionLoadTest(unittest.TestCase):
             "method": "session/load",
             "params": {"sessionId": "main", "cwd": "/x"},
         }))
+        srv2.tick()
         self.assertEqual(len(calls), 2)
-        replayed = [
-            m["params"]["update"]["content"]["text"]
-            for m in writer2.messages[:-1]
-            if m.get("method") == "session/update"
-            and m["params"]["update"]["sessionUpdate"] == "agent_message_chunk"
+        self.assertEqual(writer2.by_id(22)[0]["error"]["code"], acp.GATEWAY_ERROR)
+        self.assertEqual(writer2.updates("main"), [])
+
+    def test_load_safety_limit_errors_instead_of_truncating(self):
+        gw = FakeGW()
+        gw.sessions = [{"session_id": "side-1", "title": "Huge chat", "is_thread": True}]
+        total = (acp.MAX_HISTORY_PAGES + 1) * acp.HISTORY_LIMIT
+        gw.events["side-1"] = [
+            ev(i, "assistant", f"msg-{i}", session_id="side-1")
+            for i in range(1, total + 1)
         ]
-        self.assertEqual(replayed, ["same"])
+        srv, _, _, writer = make_server(gw=gw)
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 30, "method": "session/load",
+            "params": {"sessionId": "side-1", "cwd": "/x"},
+        }))
+        for _ in range(acp.MAX_HISTORY_PAGES + 5):
+            if writer.by_id(30):
+                break
+            srv.tick()
+        resp = writer.by_id(30)
+        self.assertEqual(len(resp), 1)
+        self.assertEqual(resp[0]["error"]["code"], acp.GATEWAY_ERROR)
+        self.assertIn("limit", resp[0]["error"]["message"].lower())
+        self.assertEqual(writer.updates("side-1"), [])
+
+    def test_load_is_interruptible_by_session_cancel_between_pages(self):
+        gw = FakeGW()
+        gw.sessions = [{"session_id": "side-1", "title": "Long chat", "is_thread": True}]
+        gw.events["side-1"] = [
+            ev(i, "assistant", f"msg-{i}", session_id="side-1")
+            for i in range(1, acp.HISTORY_LIMIT * 2 + 5)
+        ]
+        srv, _, _, writer = make_server(gw=gw)
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 31, "method": "session/load",
+            "params": {"sessionId": "side-1", "cwd": "/x"},
+        }))
+        # Only page 1 should have been fetched before cancel arrives.
+        history_calls = [c for c in gw.calls if c[0] == "chat.history"]
+        self.assertEqual(len(history_calls), 1)
+        self.assertEqual(writer.by_id(31), [])
+
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "method": "session/cancel",
+            "params": {"sessionId": "side-1"},
+        }))
+        resp = writer.by_id(31)
+        self.assertEqual(len(resp), 1)
+        self.assertEqual(resp[0]["error"]["code"], acp.REQUEST_CANCELLED)
+        self.assertEqual(writer.updates("side-1"), [])
+
+        # Subsequent ticks must not fetch remaining pages or emit success.
+        srv.tick()
+        srv.tick()
+        history_calls_after = [c for c in gw.calls if c[0] == "chat.history"]
+        self.assertEqual(len(history_calls_after), 1)
+
+    def test_load_empty_page_with_has_more_errors_instead_of_succeeding(self):
+        gw = FakeGW()
+        gw.call_json = lambda method, **kw: {"chat_events": [], "has_more": True}
+        srv, _, _, writer = make_server(gw=gw)
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 32, "method": "session/load",
+            "params": {"sessionId": "main", "cwd": "/x"},
+        }))
+        resp = writer.by_id(32)
+        self.assertEqual(len(resp), 1)
+        self.assertEqual(resp[0]["error"]["code"], acp.GATEWAY_ERROR)
 
 
 class PromptStreamingAndCancelTest(unittest.TestCase):
@@ -2129,6 +2195,7 @@ class ReviewRegressionTest(unittest.TestCase):
             "jsonrpc": "2.0", "id": 3, "method": "session/load",
             "params": {"sessionId": "main"},
         }))
+        srv2.tick()
         replayed = [
             u["update"]["content"]["text"]
             for u in writer2.updates("main")
@@ -2157,7 +2224,10 @@ class ReviewRegressionTest(unittest.TestCase):
             "jsonrpc": "2.0", "id": 5, "method": "session/load",
             "params": {"sessionId": "main"},
         }))
+        while srv2._loads:
+            srv2.tick()
         self.assertEqual(len(page_calls), acp.MAX_HISTORY_PAGES)
+        self.assertEqual(writer2.by_id(5)[0]["error"]["code"], acp.GATEWAY_ERROR)
 
         # 4. NUL in cwd fails with -32602; filtered session/list never pollutes self.titles;
         # non-dict acp-cwds.json warns to stderr.

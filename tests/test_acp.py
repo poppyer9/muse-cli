@@ -346,7 +346,7 @@ class SessionLifecycleTest(unittest.TestCase):
             "jsonrpc": "2.0",
             "id": 10,
             "method": "session/list",
-            "params": {"cwd": "/home/user/repo"},
+            "params": {},
         }))
         sessions = {s["sessionId"]: s for s in writer.by_id(10)[0]["result"]["sessions"]}
         self.assertEqual(sessions["main"]["title"], "main chat")
@@ -365,7 +365,7 @@ class SessionLifecycleTest(unittest.TestCase):
             "jsonrpc": "2.0",
             "id": 11,
             "method": "session/list",
-            "params": {"cwd": "/home/user/repo"},
+            "params": {},
         }))
         sessions2 = {s["sessionId"]: s for s in writer.by_id(11)[0]["result"]["sessions"]}
         self.assertNotIn("title", sessions2["titled-1"])
@@ -508,7 +508,7 @@ class SessionLifecycleTest(unittest.TestCase):
                 "jsonrpc": "2.0",
                 "id": 20,
                 "method": "session/list",
-                "params": {"cwd": "/home/user/repo"},
+                "params": {},
             }))
             listed = writer2.by_id(20)[0]["result"]["sessions"]
             self.assertEqual([s["sessionId"] for s in listed], [lazy_id])

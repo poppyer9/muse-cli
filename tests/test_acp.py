@@ -417,6 +417,36 @@ class SessionLifecycleTest(unittest.TestCase):
                 {sid_b: "side-2"},
             )
 
+    def test_corrupt_cwd_file_is_not_overwritten_on_session_new(self):
+        with tempfile.TemporaryDirectory(dir=os.getcwd()) as tmp:
+            cwd_file = Path(tmp) / "acp-cwds.json"
+            cwd_file.write_text("{corrupt", encoding="utf-8")
+            gw = FakeGW()
+            writer = FakeWriter()
+            with io.StringIO() as err_buf, redirect_stderr(err_buf):
+                srv = acp.Server(
+                    writer.send,
+                    clock=Clock(),
+                    connect=lambda cfg: gw,
+                    cfg={"node_id": "test-node", "cookies_file": ""},
+                    cwd_file=str(cwd_file),
+                )
+                srv.handle_line(json.dumps({
+                    "jsonrpc": "2.0", "id": 1, "method": "session/new",
+                    "params": {"cwd": "/repo/src"},
+                }))
+                err = err_buf.getvalue()
+            self.assertEqual(cwd_file.read_text(encoding="utf-8"), "{corrupt")
+            self.assertIn("could not update cwds", err)
+            # In-memory fallback survives subsequent session/list refresh while file stays corrupt.
+            sid = writer.by_id(1)[0]["result"]["sessionId"]
+            self.assertEqual(srv._cwds.get(sid), "/repo/src")
+            with io.StringIO(), redirect_stderr(io.StringIO()):
+                srv.handle_line(json.dumps({
+                    "jsonrpc": "2.0", "id": 2, "method": "session/list", "params": {},
+                }))
+            self.assertEqual(srv._cwds.get(sid), "/repo/src")
+
     def test_session_list_omits_title_for_untitled_side_chats(self):
         gw = FakeGW()
         gw.sessions = [
@@ -855,6 +885,47 @@ class SessionLoadTest(unittest.TestCase):
         resp = writer.by_id(32)
         self.assertEqual(len(resp), 1)
         self.assertEqual(resp[0]["error"]["code"], acp.GATEWAY_ERROR)
+
+    def test_load_notification_completes_and_dropped_load_never_spins(self):
+        # Notification session/load (no id) still completes multi-page loads.
+        gw = FakeGW()
+        gw.events["side-1"] = [
+            ev(i, "assistant", f"msg-{i}", session_id="side-1")
+            for i in range(1, acp.HISTORY_LIMIT + 3)
+        ]
+        srv, _, _, writer = make_server(gw=gw)
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "method": "session/load",
+            "params": {"sessionId": "side-1", "cwd": "/x"},
+        }))
+        self.assertIn("side-1", srv._loads)
+        srv.tick()
+        self.assertNotIn("side-1", srv._loads)
+        self.assertIn("side-1", srv.sessions)
+        self.assertEqual([m for m in writer.messages if "id" in m], [])
+        self.assertEqual(len(writer.updates("side-1")), acp.HISTORY_LIMIT + 2)
+
+        # Two pending loads with empty self.sessions: if load 1 drops _gw and fails
+        # with GatewayError, load 2 fails too and next_wake() never busy-spins.
+        gw2 = FakeGW()
+        gw2.events["side-1"] = [ev(i, "assistant", f"a-{i}", session_id="side-1") for i in range(1, acp.HISTORY_LIMIT + 3)]
+        gw2.events["side-2"] = [ev(i, "assistant", f"b-{i}", session_id="side-2") for i in range(1, acp.HISTORY_LIMIT + 3)]
+        srv2, _, clock2, writer2 = make_server(gw=gw2)
+        srv2.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "session/load",
+            "params": {"sessionId": "side-1", "cwd": "/x"},
+        }))
+        srv2.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 2, "method": "session/load",
+            "params": {"sessionId": "side-2", "cwd": "/x"},
+        }))
+        gw2.fail = OSError("reset")
+        srv2.connect_fn = lambda cfg: (_ for _ in ()).throw(GatewayError(502, "bad gateway"))
+        srv2.tick()
+        self.assertEqual(srv2._loads, {})
+        self.assertEqual(writer2.by_id(1)[0]["error"]["code"], acp.GATEWAY_ERROR)
+        self.assertEqual(writer2.by_id(2)[0]["error"]["code"], acp.GATEWAY_ERROR)
+        self.assertGreater(srv2.next_wake(), clock2())
 
 
 class PromptStreamingAndCancelTest(unittest.TestCase):

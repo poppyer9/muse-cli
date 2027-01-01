@@ -159,8 +159,11 @@ def _file_lock(path):
             try:
                 yield
             finally:
-                fh.seek(0)
-                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                try:
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
         else:
             import fcntl
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
@@ -170,32 +173,45 @@ def _file_lock(path):
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
-def _read_json_map(path, warn=False):
-    if not path or not os.path.exists(path):
+def _read_json_map(path, warn=False, strict=False):
+    if not path:
         return {}
     try:
         with open(path, "r", encoding="utf-8") as fh:
             data = json.load(fh)
+    except FileNotFoundError:
+        return {}
     except (OSError, ValueError) as e:
         if warn:
             print(f"warning: could not read {path}: {e}", file=sys.stderr)
+        if strict:
+            raise
         return {}
     if not isinstance(data, dict):
         if warn:
             print(f"warning: expected JSON object in {path}", file=sys.stderr)
+        if strict:
+            raise ValueError(f"expected JSON object in {path}")
         return {}
     return data
 
 
-def _update_json_map(path, mutate_fn, warn=False):
+def _update_json_map(path, mutate_fn, warn=True):
     with _file_lock(path):
-        data = _read_json_map(path, warn=warn)
+        data = _read_json_map(path, warn=warn, strict=True)
         if mutate_fn(data):
             cli._write_atomic(
                 path,
                 json.dumps(data, indent=2, sort_keys=True).encode("utf-8"),
             )
         return data
+
+
+def _sorted_history_events(by_seq, no_seq):
+    return sorted(
+        [*by_seq.values(), *no_seq.values()],
+        key=lambda e: bridge._num(e.get("seq")) or 0,
+    )
 
 
 class _PendingLoad:
@@ -209,10 +225,7 @@ class _PendingLoad:
         self.pages = 0
 
     def sorted_events(self):
-        return sorted(
-            [*self.by_seq.values(), *self.no_seq.values()],
-            key=lambda e: bridge._num(e.get("seq")) or 0,
-        )
+        return _sorted_history_events(self.by_seq, self.no_seq)
 
 
 def _merge_history_page(page, by_seq, no_seq):
@@ -806,10 +819,21 @@ class Server:
         self._aliases = aliases
         self._aliases_rev = aliases_rev
 
-    def _load_aliases(self):
+    def _persist_json_map(self, path, mutate_fn, label):
+        try:
+            return _update_json_map(path, mutate_fn, warn=True)
+        except (OSError, ValueError) as exc:
+            print(f"warning: could not update {label} ({path}): {exc}", file=sys.stderr)
+            return None
+
+    def _load_aliases(self, strict=False):
         if not self._alias_file:
             return
-        self._set_aliases_from_map(_read_json_map(self._alias_file, warn=False))
+        try:
+            raw = _read_json_map(self._alias_file, warn=True, strict=strict)
+        except (OSError, ValueError):
+            return
+        self._set_aliases_from_map(raw)
 
     def _record_alias(self, acp_id, gw_sid):
         if not acp_id or acp_id == MAIN_SESSION_ID or not gw_sid or acp_id == gw_sid:
@@ -826,23 +850,23 @@ class Server:
             return changed
 
         if self._alias_file:
-            try:
-                updated = _update_json_map(self._alias_file, mutate, warn=False)
+            updated = self._persist_json_map(self._alias_file, mutate, "aliases")
+            if updated is not None:
                 self._set_aliases_from_map(updated)
                 return
-            except OSError as exc:
-                print(f"alias save error: {exc}", file=sys.stderr)
         if mutate(self._aliases):
             self._set_aliases_from_map(dict(self._aliases))
 
     def _drop_alias(self, acp_id):
         if self._alias_file:
-            try:
-                updated = _update_json_map(self._alias_file, lambda d: d.pop(acp_id, None) is not None, warn=False)
+            updated = self._persist_json_map(
+                self._alias_file,
+                lambda d: d.pop(acp_id, None) is not None,
+                "aliases",
+            )
+            if updated is not None:
                 self._set_aliases_from_map(updated)
                 return
-            except OSError as exc:
-                print(f"alias save error: {exc}", file=sys.stderr)
         prev = self._aliases.pop(acp_id, None)
         if prev is not None and self._aliases_rev.get(prev) == acp_id:
             self._aliases_rev.pop(prev, None)
@@ -1231,10 +1255,19 @@ class Server:
                 out[k] = norm
         return out
 
-    def _load_cwds(self):
+    def _load_cwds(self, strict=False):
         if not self.cwd_file:
             return {}
-        return self._normalize_cwds(_read_json_map(self.cwd_file, warn=True))
+        raw = _read_json_map(self.cwd_file, warn=True, strict=strict)
+        return self._normalize_cwds(raw)
+
+    def _refresh_cwds(self):
+        if not self.cwd_file:
+            return
+        try:
+            self._cwds = self._load_cwds(strict=True)
+        except (OSError, ValueError):
+            pass
 
     def _set_cwd(self, acp_id, cwd):
         if self.cwd_file:
@@ -1244,32 +1277,30 @@ class Server:
                 data[acp_id] = cwd
                 return True
 
-            try:
-                updated = _update_json_map(self.cwd_file, mutate, warn=True)
+            updated = self._persist_json_map(self.cwd_file, mutate, "cwds")
+            if updated is not None:
                 self._cwds = self._normalize_cwds(updated)
                 return
-            except OSError as e:
-                print(f"warning: could not write {self.cwd_file}: {e}", file=sys.stderr)
         self._cwds[acp_id] = cwd
 
     def _drop_cwd(self, acp_id):
         if self.cwd_file:
-            try:
-                updated = _update_json_map(self.cwd_file, lambda d: d.pop(acp_id, None) is not None, warn=True)
+            updated = self._persist_json_map(
+                self.cwd_file,
+                lambda d: d.pop(acp_id, None) is not None,
+                "cwds",
+            )
+            if updated is not None:
                 self._cwds = self._normalize_cwds(updated)
                 return
-            except OSError as e:
-                print(f"warning: could not write {self.cwd_file}: {e}", file=sys.stderr)
         self._cwds.pop(acp_id, None)
 
     def h_session_list(self, params, rpc_id):
         filter_cwd = _opt_abs_cwd(params)
         filter_key = _cwd_key(filter_cwd) if filter_cwd is not None else None
         fallback_cwd = os.getcwd()
-        if self.cwd_file:
-            self._cwds = self._load_cwds()
-        if self._alias_file:
-            self._load_aliases()
+        self._refresh_cwds()
+        self._load_aliases(strict=True)
         try:
             d = self._call_retry(lambda gw: gw.call_json("sessions.list"))
         finally:
@@ -1392,10 +1423,8 @@ class Server:
         seqs = _merge_history_page(page, load.by_seq, load.no_seq)
         if not has_more:
             return True
-        if not page or not seqs:
-            raise GatewayError(-1, "history pagination stalled with more events remaining")
-        oldest = min(seqs)
-        if load.before_seq is not None and oldest >= load.before_seq:
+        oldest = min(seqs) if seqs else None
+        if not page or oldest is None or (load.before_seq is not None and oldest >= load.before_seq):
             raise GatewayError(-1, "history pagination stalled with more events remaining")
         if load.pages >= MAX_HISTORY_PAGES:
             raise GatewayError(-1, f"history exceeds safety limit of {MAX_HISTORY_PAGES} pages")
@@ -1428,29 +1457,26 @@ class Server:
             return
         try:
             done = self._step_load(load)
+            if not done:
+                return
+            self._loads.pop(acp_id, None)
+            result = self._finalize_load(load)
         except AuthError as e:
             self._handle_auth_error(e, self.sessions.get(acp_id))
             return
-        except GatewayError as e:
+        except Exception as e:
             self._loads.pop(acp_id, None)
-            self._sync_idle_drop()
-            if load.gw_sid and chat.is_not_found(e) and acp_id in self._aliases:
+            if isinstance(e, GatewayError) and load.gw_sid and chat.is_not_found(e) and acp_id in self._aliases:
                 self._drop_alias(acp_id)
             if load.rpc_id is not None:
                 self._error_response(load.rpc_id, e)
-            return
-        except Exception as e:
-            self._loads.pop(acp_id, None)
+            if self._gw is None and not self.sessions:
+                self._fail_all_loads(e)
             self._sync_idle_drop()
-            if load.rpc_id is not None:
-                self._error_response(load.rpc_id, e)
             return
-        if done:
-            self._loads.pop(acp_id, None)
-            self._sync_idle_drop()
-            result = self._finalize_load(load)
-            if load.rpc_id is not None:
-                self.reply(load.rpc_id, result)
+        self._sync_idle_drop()
+        if load.rpc_id is not None:
+            self.reply(load.rpc_id, result)
 
     def _msg_id(self, m):
         return m.get("id") or f"{m['role']}-{m.get('seq') or 0}"
@@ -1643,7 +1669,7 @@ class Server:
             self._last_session_id = acp_id
             return {"configOptions": STATIC_MODEL_OPTION}
         if self._alias_file:
-            self._load_aliases()
+            self._load_aliases(strict=True)
         gw_sid = self._resolve_gw_sid(acp_id)
         load = _PendingLoad(rpc_id, acp_id, gw_sid)
         try:
@@ -1654,8 +1680,6 @@ class Server:
             raise
         if done:
             return self._finalize_load(load)
-        if rpc_id is None:
-            return _DEFERRED
         self._loads[acp_id] = load
         self._sync_idle_drop()
         return _DEFERRED
@@ -1667,7 +1691,7 @@ class Server:
         existing = self.sessions.get(acp_id)
         is_lazy = existing is not None and existing.lazy
         if not is_lazy and self._alias_file:
-            self._load_aliases()
+            self._load_aliases(strict=True)
         gw_sid = None if is_lazy else self._resolve_gw_sid(acp_id)
         if not is_lazy:
             cli.session_op(self.gw(), "delete", gw_sid)
@@ -2132,7 +2156,7 @@ class Server:
         times = [now + 1.0]
         if self.reconnect_at is not None:
             times.append(self.reconnect_at)
-        elif self._loads:
+        elif self._loads and self._gw is not None:
             times.append(now)
         elif self._gw is not None:
             if self._idle_drop_at is not None:
@@ -2175,7 +2199,7 @@ class Server:
             if target is not None:
                 self._stream.watch(target, self._resolve_gw_sid(target))
         if self.reconnect_at is not None:
-            if not self.sessions:
+            if not self.sessions and not self._loads:
                 self._sync_idle_drop()
                 return
             if now >= self.reconnect_at:

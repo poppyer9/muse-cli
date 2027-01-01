@@ -754,7 +754,7 @@ class SessionLoadTest(unittest.TestCase):
             [(u["sessionUpdate"], u["messageId"], u["content"]["text"]) for u in updates[1:]],
             [
                 ("user_message_chunk", "user-msg-1", "Plan a trip"),
-                ("agent_thought_chunk", "assistant-msg-2", "Let me check..."),
+                ("agent_message_chunk", "assistant-msg-2", "Let me check..."),
                 ("agent_message_chunk", "assistant-msg-3", "Done!"),
             ],
         )
@@ -951,13 +951,13 @@ class PromptStreamingAndCancelTest(unittest.TestCase):
         self.assertEqual(gw.opened[0][0], "chat.stream")
         self.assertNotIn("session_id", gw.opened[0][1])
 
-        # Commentary arrives: thought chunk, must NOT start settle window.
+        # Commentary arrives: public message chunk, must NOT start settle window.
         gw.events[None].append(ev(2, "assistant", "Checking...", commentary=True))
         clock.advance(1.0)
         srv.tick()
         self.assertEqual(
             [(u["update"]["sessionUpdate"], u["update"]["content"]["text"]) for u in writer.updates("main")],
-            [("agent_thought_chunk", "Checking...")],
+            [("agent_message_chunk", "Checking...")],
         )
         # Even 5s after commentary, turn stays open (waiting for real answer).
         clock.advance(5.0)
@@ -978,7 +978,7 @@ class PromptStreamingAndCancelTest(unittest.TestCase):
                 for u in writer.updates("main")
                 if u["update"]["sessionUpdate"] == "agent_message_chunk"
             ],
-            [],
+            ["Checking..."],
         )
         gw.events[None][-1] = ev(3, "assistant", "Hello world!", status="completed")
         clock.advance(1.0)
@@ -989,8 +989,11 @@ class PromptStreamingAndCancelTest(unittest.TestCase):
             for u in writer.updates("main")
             if u["update"]["sessionUpdate"] == "agent_message_chunk"
         ]
-        self.assertEqual(chunks, ["Hello world!"])
-        self.assertEqual("".join(chunks), "Hello world!")
+        self.assertEqual(chunks, ["Checking...", "Hello world!"])
+        self.assertEqual(
+            [u for u in writer.updates("main") if u["update"]["sessionUpdate"] == "agent_thought_chunk"],
+            [],
+        )
         self.assertEqual(writer.by_id(2), [])
 
         # Settle window (3.0s) has not elapsed yet at +2.0s.
@@ -4123,18 +4126,21 @@ class LiveStreamTest(unittest.TestCase):
             ]
             clock.advance(srv.send_poll)
             srv.tick()
-            all_thought = "".join(
+            all_thought = [
                 u["update"]["content"]["text"]
                 for u in writer.updates("side-1")
                 if u["update"]["sessionUpdate"] == "agent_thought_chunk"
-            )
-            all_msg = "".join(
-                u["update"]["content"]["text"]
+            ]
+            all_msg = [
+                (u["update"]["messageId"], u["update"]["content"]["text"])
                 for u in writer.updates("side-1")
                 if u["update"]["sessionUpdate"] == "agent_message_chunk"
+            ]
+            self.assertEqual(all_thought, [])
+            self.assertEqual(
+                all_msg,
+                [("assistant-msg-12", "Thinking..."), ("assistant-msg-13", "Draft from poll + tail")],
             )
-            self.assertEqual(all_thought, "Thinking...")
-            self.assertEqual(all_msg, "Draft from poll + tail")
         finally:
             srv.close()
 

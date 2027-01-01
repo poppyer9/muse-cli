@@ -1484,8 +1484,7 @@ class Server:
     def _chunk_kind(self, m):
         if m["role"] == "user":
             return "user_message_chunk"
-        if m.get("commentary"):
-            return "agent_thought_chunk"
+        # Public commentary matches live delta chunks and Muse UI; only turn-settle treats it differently.
         return "agent_message_chunk"
 
     def _finish_turn(self, st, stop_reason=None, exc=None, schedule_reconnect=True):

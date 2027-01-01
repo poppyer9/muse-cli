@@ -430,6 +430,73 @@ class SessionLifecycleTest(unittest.TestCase):
                 }))
                 self.assertEqual(writer.by_id(rid)[0]["error"]["code"], acp.INVALID_PARAMS)
 
+            # session/load without cwd preserves the existing persisted binding.
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 13, "method": "session/load",
+                "params": {"sessionId": "web-1"},
+            }))
+            self.assertIn("result", writer.by_id(13)[0])
+            self.assertEqual(json.loads(Path(cwd_file).read_text(encoding="utf-8"))["web-1"], "/repo/b")
+
+            # Main chat (gw_sid=None) also supports claiming and /cd moving.
+            gw.events[None] = [
+                {"seq": 1, "role": "user", "text": "hi main"},
+                {"seq": 2, "role": "assistant", "text": "hello"},
+            ]
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 14, "method": "session/load",
+                "params": {"sessionId": "main", "cwd": "/repo/a"},
+            }))
+            self.assertIn("result", writer.by_id(14)[0])
+            self.assertEqual(json.loads(Path(cwd_file).read_text(encoding="utf-8"))["main"], "/repo/a")
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 15, "method": "session/load",
+                "params": {"sessionId": "main", "cwd": "/repo/b"},
+            }))
+            self.assertIn("result", writer.by_id(15)[0])
+            self.assertEqual(json.loads(Path(cwd_file).read_text(encoding="utf-8"))["main"], "/repo/b")
+
+            # Multi-page session/load cancelled mid-pagination does not overwrite persisted cwd.
+            gw.events["web-1"] = [
+                ev(i, "user" if i % 2 == 1 else "assistant", f"m-{i}", session_id="web-1")
+                for i in range(1, 43)
+            ]
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 16, "method": "session/load",
+                "params": {"sessionId": "web-1", "cwd": "/repo/cancelled"},
+            }))
+            self.assertEqual(writer.by_id(16), [])
+            self.assertEqual(json.loads(Path(cwd_file).read_text(encoding="utf-8"))["web-1"], "/repo/b")
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "method": "session/cancel",
+                "params": {"sessionId": "web-1"},
+            }))
+            self.assertEqual(writer.by_id(16)[0]["error"]["code"], acp.REQUEST_CANCELLED)
+            self.assertEqual(json.loads(Path(cwd_file).read_text(encoding="utf-8"))["web-1"], "/repo/b")
+
+            # A second already-running Server sees the claimed/moved cwds on session/list.
+            writer2 = FakeWriter()
+            srv2 = acp.Server(
+                writer2.send,
+                clock=Clock(),
+                connect=lambda cfg: gw,
+                cfg={"node_id": "test-node", "cookies_file": ""},
+                cwd_file=cwd_file,
+                alias_file=None,
+            )
+            srv.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 17, "method": "session/load",
+                "params": {"sessionId": "main", "cwd": "/repo/d"},
+            }))
+            srv2.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 18, "method": "session/list",
+                "params": {"cwd": "/repo/d"},
+            }))
+            self.assertEqual(
+                [(s["sessionId"], s["cwd"]) for s in writer2.by_id(18)[0]["result"]["sessions"]],
+                [("main", "/repo/d")],
+            )
+
     def test_two_servers_preserve_cwds_and_aliases_across_windows(self):
         with tempfile.TemporaryDirectory(dir=os.getcwd()) as tmp:
             cwd_file = str(Path(tmp) / "acp-cwds.json")

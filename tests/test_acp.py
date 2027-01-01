@@ -329,6 +329,94 @@ class SessionLifecycleTest(unittest.TestCase):
             self.assertNotIn(sid1, saved)
             self.assertEqual(saved[sid2], "/repo/tests")
 
+    def test_two_servers_preserve_cwds_and_aliases_across_windows(self):
+        with tempfile.TemporaryDirectory(dir=os.getcwd()) as tmp:
+            cwd_file = str(Path(tmp) / "acp-cwds.json")
+            alias_file = str(Path(tmp) / "acp-sessions.json")
+            gw = FakeGW()
+
+            def new_srv():
+                w = FakeWriter()
+                s = acp.Server(
+                    w.send,
+                    clock=Clock(),
+                    connect=lambda cfg: gw,
+                    cfg={"node_id": "test-node", "cookies_file": ""},
+                    cwd_file=cwd_file,
+                    alias_file=alias_file,
+                )
+                return s, w
+
+            # Start both servers before either creates a session.
+            srv1, w1 = new_srv()
+            srv2, w2 = new_srv()
+
+            srv1.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "session/new",
+                "params": {"cwd": "/repo/src"},
+            }))
+            sid_a = w1.by_id(1)[0]["result"]["sessionId"]
+            srv2.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 2, "method": "session/new",
+                "params": {"cwd": "/repo/tests"},
+            }))
+            sid_b = w2.by_id(2)[0]["result"]["sessionId"]
+
+            # Materialize aliases in both servers independently.
+            srv1.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+                "params": {"sessionId": sid_a, "prompt": [{"type": "text", "text": "hello a"}]},
+            }))
+            srv2.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 4, "method": "session/prompt",
+                "params": {"sessionId": sid_b, "prompt": [{"type": "text", "text": "hello b"}]},
+            }))
+
+            saved_cwds = json.loads(Path(cwd_file).read_text(encoding="utf-8"))
+            self.assertEqual(saved_cwds, {sid_a: "/repo/src", sid_b: "/repo/tests"})
+            saved_aliases = json.loads(Path(alias_file).read_text(encoding="utf-8"))
+            self.assertEqual(saved_aliases, {sid_a: "side-1", sid_b: "side-2"})
+
+            gw.sessions = [
+                {"session_id": "side-1", "title": "A", "is_thread": True, "updated_at_ms": 1700000001000},
+                {"session_id": "side-2", "title": "B", "is_thread": True, "updated_at_ms": 1700000002000},
+            ]
+
+            srv3, w3 = new_srv()
+            for idx, (s, w) in enumerate(((srv1, w1), (srv2, w2), (srv3, w3))):
+                rid_src = 100 + idx * 2
+                rid_tests = rid_src + 1
+                s.handle_line(json.dumps({
+                    "jsonrpc": "2.0", "id": rid_src, "method": "session/list",
+                    "params": {"cwd": "/repo/src"},
+                }))
+                s.handle_line(json.dumps({
+                    "jsonrpc": "2.0", "id": rid_tests, "method": "session/list",
+                    "params": {"cwd": "/repo/tests"},
+                }))
+                self.assertEqual(
+                    [r["sessionId"] for r in w.by_id(rid_src)[0]["result"]["sessions"]],
+                    [sid_a],
+                )
+                self.assertEqual(
+                    [r["sessionId"] for r in w.by_id(rid_tests)[0]["result"]["sessions"]],
+                    [sid_b],
+                )
+
+            # Deleting session A from server 1 must preserve session B on disk.
+            srv1.handle_line(json.dumps({
+                "jsonrpc": "2.0", "id": 200, "method": "session/delete",
+                "params": {"sessionId": sid_a},
+            }))
+            self.assertEqual(
+                json.loads(Path(cwd_file).read_text(encoding="utf-8")),
+                {sid_b: "/repo/tests"},
+            )
+            self.assertEqual(
+                json.loads(Path(alias_file).read_text(encoding="utf-8")),
+                {sid_b: "side-2"},
+            )
+
     def test_session_list_omits_title_for_untitled_side_chats(self):
         gw = FakeGW()
         gw.sessions = [

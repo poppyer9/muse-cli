@@ -7,6 +7,7 @@ live status, token deltas, and approvals; session/prompt never blocks so
 session/cancel, multi-session polling, and out-of-turn updates run concurrently.
 """
 import codecs
+import contextlib
 import datetime
 import json
 import math
@@ -138,6 +139,62 @@ def _opt_abs_cwd(params, key="cwd"):
 
 def _cwd_key(path):
     return os.path.normcase(path)
+
+
+@contextlib.contextmanager
+def _file_lock(path):
+    lock_path = f"{path}.lock"
+    parent = os.path.dirname(os.path.abspath(lock_path)) or "."
+    os.makedirs(parent, exist_ok=True)
+    with open(lock_path, "a+b") as fh:
+        if os.name == "nt":
+            import msvcrt
+            fh.seek(0)
+            if os.fstat(fh.fileno()).st_size == 0:
+                fh.write(b"\0")
+                fh.flush()
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def _read_json_map(path, warn=False):
+    if not path or not os.path.exists(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError) as e:
+        if warn:
+            print(f"warning: could not read {path}: {e}", file=sys.stderr)
+        return {}
+    if not isinstance(data, dict):
+        if warn:
+            print(f"warning: expected JSON object in {path}", file=sys.stderr)
+        return {}
+    return data
+
+
+def _update_json_map(path, mutate_fn, warn=False):
+    with _file_lock(path):
+        data = _read_json_map(path, warn=warn)
+        if mutate_fn(data):
+            cli._write_atomic(
+                path,
+                json.dumps(data, indent=2, sort_keys=True).encode("utf-8"),
+            )
+        return data
 
 
 class _InFlightTurn:
@@ -699,54 +756,59 @@ class Server:
         if self._stream is not None:
             self._stream.set_wake(fn)
 
+    def _set_aliases_from_map(self, raw):
+        aliases = {}
+        aliases_rev = {}
+        for k, v in raw.items():
+            if isinstance(k, str) and k and k != MAIN_SESSION_ID and isinstance(v, str) and v:
+                old_k = aliases_rev.get(v)
+                if old_k is not None and old_k != k:
+                    aliases.pop(old_k, None)
+                aliases[k] = v
+                aliases_rev[v] = k
+        self._aliases = aliases
+        self._aliases_rev = aliases_rev
+
     def _load_aliases(self):
         if not self._alias_file:
             return
-        try:
-            with open(self._alias_file, encoding="utf-8") as fh:
-                raw = json.load(fh)
-        except (OSError, ValueError):
-            return
-        if not isinstance(raw, dict):
-            return
-        for k, v in raw.items():
-            if isinstance(k, str) and k and k != MAIN_SESSION_ID and isinstance(v, str) and v:
-                old_k = self._aliases_rev.get(v)
-                if old_k is not None and old_k != k:
-                    self._aliases.pop(old_k, None)
-                self._aliases[k] = v
-                self._aliases_rev[v] = k
-
-    def _save_aliases(self):
-        if not self._alias_file:
-            return
-        try:
-            cli._write_atomic(self._alias_file, json.dumps(self._aliases, indent=2).encode("utf-8"))
-        except OSError as exc:
-            print(f"alias save error: {exc}", file=sys.stderr)
+        self._set_aliases_from_map(_read_json_map(self._alias_file, warn=False))
 
     def _record_alias(self, acp_id, gw_sid):
         if not acp_id or acp_id == MAIN_SESSION_ID or not gw_sid or acp_id == gw_sid:
             return
-        prev = self._aliases.get(acp_id)
-        if prev == gw_sid:
-            return
-        if prev is not None:
-            self._aliases_rev.pop(prev, None)
-        old_acp = self._aliases_rev.get(gw_sid)
-        if old_acp is not None and old_acp != acp_id:
-            self._aliases.pop(old_acp, None)
-        self._aliases[acp_id] = gw_sid
-        self._aliases_rev[gw_sid] = acp_id
-        self._save_aliases()
+
+        def mutate(data):
+            changed = False
+            for k in [k for k, v in data.items() if v == gw_sid and k != acp_id]:
+                data.pop(k, None)
+                changed = True
+            if data.get(acp_id) != gw_sid:
+                data[acp_id] = gw_sid
+                changed = True
+            return changed
+
+        if self._alias_file:
+            try:
+                updated = _update_json_map(self._alias_file, mutate, warn=False)
+                self._set_aliases_from_map(updated)
+                return
+            except OSError as exc:
+                print(f"alias save error: {exc}", file=sys.stderr)
+        if mutate(self._aliases):
+            self._set_aliases_from_map(dict(self._aliases))
 
     def _drop_alias(self, acp_id):
+        if self._alias_file:
+            try:
+                updated = _update_json_map(self._alias_file, lambda d: d.pop(acp_id, None) is not None, warn=False)
+                self._set_aliases_from_map(updated)
+                return
+            except OSError as exc:
+                print(f"alias save error: {exc}", file=sys.stderr)
         prev = self._aliases.pop(acp_id, None)
-        if prev is None:
-            return
-        if self._aliases_rev.get(prev) == acp_id:
+        if prev is not None and self._aliases_rev.get(prev) == acp_id:
             self._aliases_rev.pop(prev, None)
-        self._save_aliases()
 
     def _resolve_gw_sid(self, acp_id):
         if acp_id == MAIN_SESSION_ID:
@@ -1122,18 +1184,7 @@ class Server:
         self._sync_idle_drop()
         return st
 
-    def _load_cwds(self):
-        if not self.cwd_file or not os.path.exists(self.cwd_file):
-            return {}
-        try:
-            with open(self.cwd_file, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-        except (OSError, ValueError) as e:
-            print(f"warning: could not read {self.cwd_file}: {e}", file=sys.stderr)
-            return {}
-        if not isinstance(data, dict):
-            print(f"warning: expected JSON object in {self.cwd_file}", file=sys.stderr)
-            return {}
+    def _normalize_cwds(self, data):
         out = {}
         for k, v in data.items():
             norm = _norm_abs_cwd(v)
@@ -1141,25 +1192,45 @@ class Server:
                 out[k] = norm
         return out
 
-    def _save_cwds(self):
+    def _load_cwds(self):
         if not self.cwd_file:
-            return
-        try:
-            cli._write_atomic(
-                self.cwd_file,
-                json.dumps(self._cwds, indent=2, sort_keys=True).encode("utf-8"),
-            )
-        except OSError as e:
-            print(f"warning: could not write {self.cwd_file}: {e}", file=sys.stderr)
+            return {}
+        return self._normalize_cwds(_read_json_map(self.cwd_file, warn=True))
+
+    def _set_cwd(self, acp_id, cwd):
+        if self.cwd_file:
+            def mutate(data):
+                if data.get(acp_id) == cwd:
+                    return False
+                data[acp_id] = cwd
+                return True
+
+            try:
+                updated = _update_json_map(self.cwd_file, mutate, warn=True)
+                self._cwds = self._normalize_cwds(updated)
+                return
+            except OSError as e:
+                print(f"warning: could not write {self.cwd_file}: {e}", file=sys.stderr)
+        self._cwds[acp_id] = cwd
 
     def _drop_cwd(self, acp_id):
-        if self._cwds.pop(acp_id, None) is not None:
-            self._save_cwds()
+        if self.cwd_file:
+            try:
+                updated = _update_json_map(self.cwd_file, lambda d: d.pop(acp_id, None) is not None, warn=True)
+                self._cwds = self._normalize_cwds(updated)
+                return
+            except OSError as e:
+                print(f"warning: could not write {self.cwd_file}: {e}", file=sys.stderr)
+        self._cwds.pop(acp_id, None)
 
     def h_session_list(self, params, rpc_id):
         filter_cwd = _opt_abs_cwd(params)
         filter_key = _cwd_key(filter_cwd) if filter_cwd is not None else None
         fallback_cwd = os.getcwd()
+        if self.cwd_file:
+            self._cwds = self._load_cwds()
+        if self._alias_file:
+            self._load_aliases()
         try:
             d = self._call_retry(lambda gw: gw.call_json("sessions.list"))
         finally:
@@ -1213,8 +1284,7 @@ class Server:
         sid = f"acp-{uuid.uuid4().hex}"
         self.sessions[sid] = _SessionState(sid, None, lazy=True)
         if cwd is not None:
-            self._cwds[sid] = cwd
-            self._save_cwds()
+            self._set_cwd(sid, cwd)
         self._last_session_id = sid
         self._sync_idle_drop()
         return {"sessionId": sid, "configOptions": STATIC_MODEL_OPTION}
@@ -1422,6 +1492,8 @@ class Server:
         if old is not None and old.lazy:
             self._last_session_id = acp_id
             return {"configOptions": STATIC_MODEL_OPTION}
+        if self._alias_file:
+            self._load_aliases()
         gw_sid = self._resolve_gw_sid(acp_id)
         try:
             events = self._full_history(gw_sid)
@@ -1484,12 +1556,13 @@ class Server:
         if acp_id == MAIN_SESSION_ID:
             raise BadParams("cannot delete the main chat")
         existing = self.sessions.get(acp_id)
-        if existing is not None and existing.lazy:
-            self._forget_session(acp_id, stop_reason="cancelled")
-            return {}
-        gw_sid = self._resolve_gw_sid(acp_id)
-        cli.session_op(self.gw(), "delete", gw_sid)
-        self._forget_session(acp_id, stop_reason="cancelled")
+        is_lazy = existing is not None and existing.lazy
+        if not is_lazy and self._alias_file:
+            self._load_aliases()
+        gw_sid = None if is_lazy else self._resolve_gw_sid(acp_id)
+        if not is_lazy:
+            cli.session_op(self.gw(), "delete", gw_sid)
+        self._forget_session(acp_id, stop_reason="cancelled", is_lazy=is_lazy, gw_sid=gw_sid)
         return {}
 
     def _baseline(self, gw_sid, known_max):

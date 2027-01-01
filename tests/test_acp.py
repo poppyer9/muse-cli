@@ -1095,6 +1095,131 @@ class SessionLoadTest(unittest.TestCase):
         self.assertEqual(writer2.by_id(2)[0]["error"]["code"], acp.GATEWAY_ERROR)
         self.assertGreater(srv2.next_wake(), clock2())
 
+    def test_load_retries_transient_502_nonblocking_and_succeeds(self):
+        gw = FakeGW()
+        gw.events["side-1"] = [ev(1, "user", "hi", session_id="side-1"), ev(2, "assistant", "hello", session_id="side-1")]
+        orig_call_json = gw.call_json
+        attempts = {"n": 0}
+
+        def flaky(method, **kw):
+            if method == "chat.history":
+                attempts["n"] += 1
+                if attempts["n"] <= 2:
+                    raise GatewayError(502, "service unavailable")
+            return orig_call_json(method, **kw)
+
+        gw.call_json = flaky
+        srv, _, clock, writer = make_server(gw=gw)
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 33, "method": "session/load",
+            "params": {"sessionId": "side-1", "cwd": "/x"},
+        }))
+        # First attempt failed with 502 -> deferred, scheduled at +1.0s, no reply yet.
+        self.assertEqual(attempts["n"], 1)
+        self.assertEqual(writer.by_id(33), [])
+        self.assertIn("side-1", srv._loads)
+        self.assertEqual(srv.next_wake(), clock() + 1.0)
+
+        # Tick before retry_at must NOT retry early.
+        clock.advance(0.5)
+        srv.tick()
+        self.assertEqual(attempts["n"], 1)
+        self.assertEqual(writer.by_id(33), [])
+
+        # Advance past first backoff -> 2nd attempt also 502 -> scheduled at +2.0s.
+        clock.advance(0.5)
+        srv.tick()
+        self.assertEqual(attempts["n"], 2)
+        self.assertEqual(writer.by_id(33), [])
+        self.assertIn("side-1", srv._loads)
+
+        # Advance past second backoff -> 3rd attempt succeeds and replays messages.
+        clock.advance(2.0)
+        srv.tick()
+        self.assertEqual(attempts["n"], 3)
+        self.assertNotIn("side-1", srv._loads)
+        resp = writer.by_id(33)
+        self.assertEqual(len(resp), 1)
+        self.assertIn("result", resp[0])
+        texts = [u["update"]["content"]["text"] for u in writer.updates("side-1") if "content" in u["update"]]
+        self.assertEqual(texts, ["hi", "hello"])
+
+    def test_load_retries_exhausted_and_non_retryable_status(self):
+        # 502 persists past all retries -> returns GATEWAY_ERROR and clears _loads.
+        gw = FakeGW()
+        attempts = {"n": 0}
+
+        def always_502(method, **kw):
+            if method == "chat.history":
+                attempts["n"] += 1
+                raise GatewayError(502, "service unavailable")
+            return {}
+
+        gw.call_json = always_502
+        srv, _, clock, writer = make_server(gw=gw)
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 34, "method": "session/load",
+            "params": {"sessionId": "side-1", "cwd": "/x"},
+        }))
+        for delay in acp._LOAD_RETRY_DELAYS:
+            self.assertEqual(writer.by_id(34), [])
+            clock.advance(delay)
+            srv.tick()
+        self.assertEqual(attempts["n"], 1 + len(acp._LOAD_RETRY_DELAYS))
+        self.assertNotIn("side-1", srv._loads)
+        resp = writer.by_id(34)
+        self.assertEqual(len(resp), 1)
+        self.assertEqual(resp[0]["error"]["code"], acp.GATEWAY_ERROR)
+
+        # Non-retryable 404 fails immediately with zero retries.
+        gw404 = FakeGW()
+        calls404 = {"n": 0}
+
+        def always_404(method, **kw):
+            if method == "chat.history":
+                calls404["n"] += 1
+                raise GatewayError(404, "not found")
+            return {}
+
+        gw404.call_json = always_404
+        srv404, _, _, writer404 = make_server(gw=gw404)
+        srv404.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 35, "method": "session/load",
+            "params": {"sessionId": "side-1", "cwd": "/x"},
+        }))
+        self.assertEqual(calls404["n"], 1)
+        self.assertNotIn("side-1", srv404._loads)
+        self.assertEqual(writer404.by_id(35)[0]["error"]["code"], acp.GATEWAY_ERROR)
+
+    def test_load_retry_is_cancellable_during_backoff(self):
+        gw = FakeGW()
+        attempts = {"n": 0}
+
+        def always_502(method, **kw):
+            if method == "chat.history":
+                attempts["n"] += 1
+                raise GatewayError(502, "service unavailable")
+            return {}
+
+        gw.call_json = always_502
+        srv, _, clock, writer = make_server(gw=gw)
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 36, "method": "session/load",
+            "params": {"sessionId": "side-1", "cwd": "/x"},
+        }))
+        self.assertEqual(attempts["n"], 1)
+        self.assertIn("side-1", srv._loads)
+
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "method": "session/cancel",
+            "params": {"sessionId": "side-1"},
+        }))
+        self.assertNotIn("side-1", srv._loads)
+        self.assertEqual(writer.by_id(36)[0]["error"]["code"], acp.REQUEST_CANCELLED)
+        clock.advance(10.0)
+        srv.tick()
+        self.assertEqual(attempts["n"], 1)
+
 
 class PromptStreamingAndCancelTest(unittest.TestCase):
     def test_prompt_buffers_mutable_drafts_streams_commentary_and_settles(self):

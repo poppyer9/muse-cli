@@ -65,6 +65,8 @@ MAX_PENDING = 64
 EMPTY_IDLE_TTL = 15.0
 BACKOFF_MAX = bridge.BACKOFF_MAX
 _TRANSIENT_NET = (CurlError, OSError)
+_RETRYABLE_GATEWAY_STATUS = (502, 503, 504)
+_LOAD_RETRY_DELAYS = (1.0, 2.0, 3.0)
 _UNSET = object()
 
 
@@ -224,6 +226,8 @@ class _PendingLoad:
         self.no_seq = {}
         self.before_seq = None
         self.pages = 0
+        self.retries = 0
+        self.retry_at = None
 
     def sorted_events(self):
         return _sorted_history_events(self.by_seq, self.no_seq)
@@ -1452,12 +1456,32 @@ class Server:
                 self._error_response(load.rpc_id, exc, schedule_reconnect=False)
         return True
 
+    def _schedule_load_retry(self, load, exc):
+        if self._gw is None or not isinstance(exc, GatewayError) or exc.status not in _RETRYABLE_GATEWAY_STATUS:
+            return False
+        if load.retries >= len(_LOAD_RETRY_DELAYS):
+            return False
+        delay = _LOAD_RETRY_DELAYS[load.retries]
+        load.retries += 1
+        load.retry_at = self.clock() + delay
+        self._loads[load.acp_id] = load
+        self._sync_idle_drop()
+        print(
+            f"session/load retry ({load.acp_id}, {load.retries}/{len(_LOAD_RETRY_DELAYS)}, in {delay:g}s): {error_text(exc)}",
+            file=sys.stderr,
+        )
+        return True
+
     def _advance_load(self, acp_id):
         load = self._loads.get(acp_id)
         if load is None:
             return
+        if load.retry_at is not None and self.clock() < load.retry_at:
+            return
+        load.retry_at = None
         try:
             done = self._step_load(load)
+            load.retries = 0
             if not done:
                 return
             self._loads.pop(acp_id, None)
@@ -1466,6 +1490,8 @@ class Server:
             self._handle_auth_error(e, self.sessions.get(acp_id))
             return
         except Exception as e:
+            if self._schedule_load_retry(load, e):
+                return
             self._loads.pop(acp_id, None)
             if isinstance(e, GatewayError) and load.gw_sid and chat.is_not_found(e) and acp_id in self._aliases:
                 self._drop_alias(acp_id)
@@ -1680,6 +1706,8 @@ class Server:
         try:
             done = self._step_load(load)
         except GatewayError as e:
+            if self._schedule_load_retry(load, e):
+                return _DEFERRED
             if gw_sid and chat.is_not_found(e) and acp_id in self._aliases:
                 self._drop_alias(acp_id)
             raise
@@ -2161,9 +2189,9 @@ class Server:
         times = [now + 1.0]
         if self.reconnect_at is not None:
             times.append(self.reconnect_at)
-        elif self._loads and self._gw is not None:
-            times.append(now)
         elif self._gw is not None:
+            for load in self._loads.values():
+                times.append(now if load.retry_at is None else load.retry_at)
             if self._idle_drop_at is not None:
                 times.append(self._idle_drop_at)
             if self.sessions:

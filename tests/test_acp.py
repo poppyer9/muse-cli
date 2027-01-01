@@ -1220,6 +1220,32 @@ class SessionLoadTest(unittest.TestCase):
         srv.tick()
         self.assertEqual(attempts["n"], 1)
 
+    def test_load_retry_fails_fast_when_another_rpc_drops_gw_during_backoff(self):
+        gw = FakeGW()
+
+        def call_json(method, **kw):
+            if method == "chat.history":
+                raise GatewayError(502, "service unavailable")
+            if method == "sessions.list":
+                raise OSError("connection reset")
+            return {}
+
+        gw.call_json = call_json
+        srv, _, _, writer = make_server(gw=gw)
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 37, "method": "session/load",
+            "params": {"sessionId": "side-1", "cwd": "/x"},
+        }))
+        self.assertIn("side-1", srv._loads)
+        self.assertEqual(writer.by_id(37), [])
+
+        # Another RPC drops _gw while self.sessions is empty -> backed-off load fails fast, not stranded.
+        srv.connect_fn = lambda cfg: (_ for _ in ()).throw(OSError("connection reset"))
+        srv.handle_line(json.dumps({"jsonrpc": "2.0", "id": 38, "method": "session/list", "params": {}}))
+        self.assertEqual(srv._loads, {})
+        self.assertEqual(writer.by_id(37)[0]["error"]["code"], acp.GATEWAY_ERROR)
+        self.assertEqual(writer.by_id(38)[0]["error"]["code"], acp.GATEWAY_ERROR)
+
 
 class PromptStreamingAndCancelTest(unittest.TestCase):
     def test_prompt_buffers_mutable_drafts_streams_commentary_and_settles(self):

@@ -1150,6 +1150,8 @@ class Server:
         if isinstance(exc, GatewayError):
             if schedule_reconnect:
                 self._ensure_reconnect()
+            if self._gw is None and not self.sessions:
+                self._fail_all_loads(exc)
             code, msg = bridge.server_reason(exc)
             detail = msg or str(exc)
             data = {"status": exc.status}
@@ -1166,6 +1168,8 @@ class Server:
             self.drop_gw()
             if schedule_reconnect:
                 self._schedule_reconnect()
+            if self._gw is None and not self.sessions:
+                self._fail_all_loads(exc)
             code = TIMEOUT_ERROR if is_timeout(exc) else GATEWAY_ERROR
             self.error(rpc_id, code, error_text(exc))
             return

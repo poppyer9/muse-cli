@@ -121,16 +121,24 @@ class EventTapTest(unittest.TestCase):
                 pass
 
         tap = FakeTap()
-        srv = acp.Server(lambda m: None, connect=lambda cfg: MiniGW(), cfg={"node_id": "t"}, tap=tap)
+        sent = []
+        srv = acp.Server(sent.append, connect=lambda cfg: MiniGW(), cfg={"node_id": "t"}, tap=tap)
         # initialize must NOT start the tap.
         srv.handle_line(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}))
         self.assertEqual(events, [])
         srv.handle_line(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "session/load", "params": {"sessionId": "s1"}}))
         self.assertEqual(events, [("start",), ("watch", "s1")])
         srv.handle_line(json.dumps({"jsonrpc": "2.0", "id": 3, "method": "session/new", "params": {}}))
-        self.assertEqual(events[-1], ("watch", "new-1"))
+        lazy_id = [m for m in sent if m.get("id") == 3][0]["result"]["sessionId"]
+        # Lazy session/new has no VM session id yet, so the tap stays on s1 until first prompt.
+        self.assertEqual(events[-1], ("watch", "s1"))
         srv.handle_line(json.dumps({
             "jsonrpc": "2.0", "id": 4, "method": "session/prompt",
+            "params": {"sessionId": lazy_id, "prompt": [{"type": "text", "text": "hi"}]},
+        }))
+        self.assertEqual(events[-1], ("watch", "new-1"))
+        srv.handle_line(json.dumps({
+            "jsonrpc": "2.0", "id": 5, "method": "session/prompt",
             "params": {"sessionId": "main", "prompt": [{"type": "text", "text": "hi"}]},
         }))
         self.assertEqual(events[-1], ("watch", None))

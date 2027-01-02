@@ -1901,6 +1901,36 @@ class ReviewRegressionTest(unittest.TestCase):
         self.assertEqual(writer.by_id(2)[0]["error"]["code"], acp.INVALID_PARAMS)
 
 
+class ApprovalTimingTest(unittest.TestCase):
+    def test_pending_approval_defers_only_until_hard_deadline(self):
+        turn = acp._InFlightTurn(1, 0, acp.WAIT, hard_deadline=acp.MAX_WAIT)
+        self.assertTrue(turn.defer_for_approval(acp.WAIT, acp.WAIT))
+        self.assertEqual(turn.deadline, 2 * acp.WAIT)
+        self.assertTrue(turn.defer_for_approval(acp.MAX_WAIT - 1, acp.WAIT))
+        self.assertEqual(turn.deadline, acp.MAX_WAIT)
+        self.assertFalse(turn.defer_for_approval(acp.MAX_WAIT, acp.WAIT))
+        self.assertFalse(turn.defer_for_approval(acp.MAX_WAIT + 1, acp.WAIT))
+
+    def test_initial_wait_cannot_exceed_hard_deadline(self):
+        turn = acp._InFlightTurn(1, 0, acp.WAIT, hard_deadline=acp.WAIT / 2)
+        self.assertEqual(turn.deadline, acp.WAIT / 2)
+
+    def test_disconnect_shortens_only_the_slow_approval_poll(self):
+        srv = acp.make_server(print)
+        self.addCleanup(srv.close)
+        srv._set_stream_connected(True)
+        srv._next_approvals = srv.clock() + srv._approval_interval()
+        before = srv.clock()
+        srv._set_stream_connected(False)
+        self.assertGreaterEqual(srv._next_approvals, before + srv.approval_poll)
+        self.assertLessEqual(srv._next_approvals, srv.clock() + srv.approval_poll)
+
+        srv._set_stream_connected(True)
+        earlier = srv._next_approvals = srv.clock() + 1
+        srv._set_stream_connected(False)
+        self.assertEqual(srv._next_approvals, earlier)
+
+
 class ApprovalsAndChoicesTest(unittest.TestCase):
     def test_cancel_discards_outstanding_forms_only_in_that_session(self):
         messages = []

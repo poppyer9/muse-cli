@@ -143,8 +143,8 @@ class _InFlightTurn:
     def __init__(self, rpc_id, baseline, deadline, hard_deadline=None):
         self.rpc_id = rpc_id
         self.baseline = baseline
-        self.deadline = deadline
         self.hard_deadline = deadline if hard_deadline is None else hard_deadline
+        self.set_deadline(deadline)
         self.last_reply_seq = 0
         self.delta_done_seq = 0
         self.task_completed = False
@@ -154,6 +154,12 @@ class _InFlightTurn:
 
     def extend_deadline(self, target):
         self.deadline = min(self.hard_deadline, max(self.deadline, target))
+
+    def defer_for_approval(self, now, wait):
+        if now >= self.hard_deadline:
+            return False
+        self.set_deadline(now + wait)
+        return True
 
 
 class _SessionState:
@@ -892,10 +898,8 @@ class Server:
         for kind, acp_id, gen, payload in self._stream.drain():
             if not self._stream.is_current(gen):
                 continue
-            if kind == "connected":
-                self._stream.connected = True
-            elif kind == "error":
-                self._stream.connected = False
+            if kind in ("connected", "error"):
+                self._set_stream_connected(kind == "connected")
             elif kind == "auth_error":
                 self._stream.mark_auth_failed()
                 self._handle_auth_error(payload, self.sessions.get(acp_id))
@@ -1762,6 +1766,11 @@ class Server:
             self._ensure_reconnect()
             return False
 
+    def _set_stream_connected(self, connected):
+        self._stream.connected = connected
+        if not connected:
+            self._next_approvals = min(self._next_approvals, self.clock() + self.approval_poll)
+
     def _approval_interval(self):
         if self._stream is not None and self._stream.connected:
             return max(self.approval_poll * 6, 30.0)
@@ -1808,14 +1817,14 @@ class Server:
         for st in list(self.sessions.values()):
             if st.turn is not None and now >= st.turn.deadline:
                 if st.turn.last_reply_seq == 0:
-                    if self._has_pending_approval(st.acp_id):
-                        st.turn.deadline = now + self.wait
-                    else:
-                        self._finish_turn(
-                            st,
-                            exc=TimeoutError(f"timed out after {self.wait:g}s waiting for reply"),
-                            schedule_reconnect=False,
-                        )
+                    if self._has_pending_approval(st.acp_id) and st.turn.defer_for_approval(now, self.wait):
+                        continue
+                    limit = self.max_wait if now >= st.turn.hard_deadline else self.wait
+                    self._finish_turn(
+                        st,
+                        exc=TimeoutError(f"timed out after {limit:g}s waiting for reply"),
+                        schedule_reconnect=False,
+                    )
                 else:
                     self._finish_turn(st, stop_reason="end_turn")
 

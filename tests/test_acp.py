@@ -3596,7 +3596,7 @@ class LiveStreamTest(unittest.TestCase):
             ev.wait(0.01)
         return pred()
 
-    def _make(self, stream_connect, gw=None, settle=3.0, debounce=0.5, max_wait=1800.0):
+    def _make(self, stream_connect, gw=None, settle=3.0, debounce=0.5, max_wait=1800.0, activity_connect=None):
         gw = gw or FakeGW()
         writer = FakeWriter()
         clock = Clock()
